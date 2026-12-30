@@ -1,0 +1,2472 @@
+diff --git a/config/m20_pro.yaml b/config/m20_pro.yaml
+index 17b925f..0da1055 100644
+--- a/config/m20_pro.yaml
++++ b/config/m20_pro.yaml
+@@ -11,9 +11,9 @@ fasterlio:
+   blind: 0.5
+   time_scale: 1e-3
+   skip_lidar_num: 0
+-  point_filter_num: 6
++  point_filter_num: 3
+   max_iteration: 4
+-  filter_size_scan: 0.5
++  filter_size_scan: 0.35
+   filter_size_map: 0.5
+   ivox_grid_resolution: 0.5
+   ivox_nearby_type: 18
+@@ -24,9 +24,9 @@ fasterlio:
+   kf_dis_th: 2.0
+   kf_angle_th: 15.0
+   acc_cov: 0.1
+-  gyr_cov: 0.1
++  gyr_cov: 0.0004
+   b_acc_cov: 0.0001
+-  b_gyr_cov: 0.0001
++  b_gyr_cov: 0.00000001
+   extrinsic_est_en: false
+   extrinsic_T:
+   - 0
+@@ -59,7 +59,8 @@ system:
+   map_path: ./data/new_map/
+   pub_tf: true
+ loop_closing:
+-  loop_kf_gap: 20
++  loop_kf_gap: 4
++  loop_retry_kf_gap: 3
+   min_id_interval: 20
+   closest_id_th: 20
+   max_range: 60.0
+@@ -76,6 +77,7 @@ lidar_loc:
+   force_2d: false
+   grid_search_angle_range: 180.0
+   grid_search_angle_step: 60
++  check_tracking_structure: true
+   lidar_loc_odom_th: 0.5
+   init_with_fp: true
+   min_init_confidence: 1.8
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 090a716..386e0f0 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -12,6 +12,11 @@ add_library(${PROJECT_NAME}.libs SHARED
+         core/lio/laser_mapping.cc
+         core/lio/pointcloud_preprocess.cc
+         core/loop_closing/loop_closing.cc
++        core/loop_closing/plane_fit.cc
++        core/loop_closing/facade_tracks.cc
++        core/loop_closing/layer_fit.cc
++        core/loop_closing/plan_view.cc
++        core/loop_closing/far_motion.cc
+ 
+         core/g2p5/g2p5_map.cc
+         core/g2p5/g2p5.cc
+diff --git a/src/common/loop_candidate.h b/src/common/loop_candidate.h
+index b72248e..c0ac0eb 100644
+--- a/src/common/loop_candidate.h
++++ b/src/common/loop_candidate.h
+@@ -21,6 +21,8 @@ struct LoopCandidate {
+     SE3 Tij_;
+ 
+     double ndt_score_ = 0.0;
++    bool surface_only_ = false;
++    Mat6d surface_info_ = Mat6d::Zero();
+ };
+ 
+ }  // namespace lightning
+diff --git a/src/core/lio/eskf.cc b/src/core/lio/eskf.cc
+index 0d24c4c..03d0e4e 100644
+--- a/src/core/lio/eskf.cc
++++ b/src/core/lio/eskf.cc
+@@ -6,6 +6,32 @@
+ 
+ namespace lightning {
+ 
++// No acceleration measurement is available over a gap. Propagate a
++// constant world velocity and a short-lived body turning rate instead of
++// integrating a zero accelerometer reading as free fall. Bias and gravity
++// estimates do not drive this transition.
++void ESKF::Coast(double dt, const Vec3d& body_rate) {
++    if (!(dt > 0) || !std::isfinite(dt)) return;
++    const double turn_time = 0.18 * (-std::expm1(-dt / 0.18));
++    const SO3 rotation = SO3::exp(body_rate * turn_time);
++    x_.pos_ += x_.vel_ * dt;
++    x_.rot_ *= rotation;
++    x_.timestamp_ += dt;
++
++    CovType F = CovType::Identity();
++    F.block<3, 3>(0, 12).diagonal().setConstant(dt);
++    F.block<3, 3>(3, 3) = rotation.matrix().transpose();
++    P_ = F * P_ * F.transpose();
++    // White acceleration and angular-rate noise over the missing interval.
++    constexpr double acc_var = 0.5 * 0.5;
++    constexpr double gyr_var = 0.10 * 0.10;
++    P_.block<3, 3>(0, 0).diagonal().array() += acc_var * dt * dt * dt / 3;
++    P_.block<3, 3>(0, 12).diagonal().array() += acc_var * dt * dt * 0.5;
++    P_.block<3, 3>(12, 0).diagonal().array() += acc_var * dt * dt * 0.5;
++    P_.block<3, 3>(12, 12).diagonal().array() += acc_var * dt;
++    P_.block<3, 3>(3, 3).diagonal().array() += gyr_var * dt;
++}
++
+ void ESKF::Predict(const double& dt, const ESKF::ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce) {
+     Eigen::Matrix<double, 24, 1> f_ = x_.get_f(gyro, acce);  // 调用get_f 获取 速度 角速度 加速度
+     Eigen::Matrix<double, 24, 23> f_x_ = x_.df_dx(acce);
+diff --git a/src/core/lio/eskf.hpp b/src/core/lio/eskf.hpp
+index f7c7053..d952e02 100644
+--- a/src/core/lio/eskf.hpp
++++ b/src/core/lio/eskf.hpp
+@@ -92,6 +92,8 @@ class ESKF {
+     /// IMU预测
+     void Predict(const double& dt, const ProcessNoiseType& Q, const Vec3d& gyro, const Vec3d& acce);
+ 
++    void Coast(double dt, const Vec3d& body_rate);
++
+     /// 自定义模型更新
+     void Update(ObsType obs, const double& R);
+ 
+diff --git a/src/core/lio/imu_processing.hpp b/src/core/lio/imu_processing.hpp
+index 812d537..e6bcf18 100644
+--- a/src/core/lio/imu_processing.hpp
++++ b/src/core/lio/imu_processing.hpp
+@@ -15,7 +15,6 @@
+ #include "common/measure_group.h"
+ #include "common/point_def.h"
+ #include "core/lio/eskf.hpp"
+-#include "core/lio/imu_filter.h"
+ #include "core/lio/pose6d.h"
+ #include "utils/timer.h"
+ 
+@@ -44,6 +43,20 @@ class ImuProcess {
+ 
+     double GetMeanAccNorm() const { return mean_acc_.norm(); }
+ 
++    // Avoid integrating isolated samples over a long outage. A short
++    // irregular interval bracketed by actual measurements is still usable.
++    static constexpr double max_imu_interval = 0.060;
++    void PredictLatest(ESKF &filter, const IMU &imu) const {
++        const double dt = imu.timestamp - filter.GetX().timestamp_;
++        if (!(dt > 0)) return;
++        if (dt > max_imu_interval) {
++            filter.Coast(dt, Vec3d::Zero());
++        } else {
++            filter.Predict(dt, Q_, imu.angular_velocity, imu.linear_acceleration * (G_m_s2 / mean_acc_.norm()));
++        }
++        filter.SetTime(imu.timestamp);
++    }
++
+     Eigen::Matrix<double, 12, 12> Q_;
+     Vec3d cov_acc_;
+     Vec3d cov_gyr_;
+@@ -76,7 +89,6 @@ class ImuProcess {
+     bool imu_need_init_ = true;
+ 
+     bool use_imu_filter_ = true;
+-    IMUFilter filter_;
+ };
+ 
+ inline ImuProcess::ImuProcess() : b_first_frame_(true), imu_need_init_(true) {
+@@ -100,6 +112,7 @@ inline void ImuProcess::Reset() {
+     angvel_last_.setZero();
+ 
+     imu_need_init_ = true;
++    b_first_frame_ = true;
+     init_iter_num_ = 1;
+     imu_queue_.clear();
+     imu_pose_.clear();
+@@ -153,6 +166,12 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
+         N++;
+     }
+ 
++    if (!(mean_acc_.norm() > 1e-6) || !mean_acc_.allFinite() || !mean_gyr_.allFinite()) {
++        LOG(WARNING) << "No usable gravity estimate, restarting initialization";
++        Reset();
++        return;
++    }
++
+     auto init_state = kf_state.GetX();
+     init_state.timestamp_ = meas.imu_.back()->timestamp;
+     init_state.grav_ = S2(-mean_acc_ / mean_acc_.norm() * G_m_s2);
+@@ -174,155 +193,121 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
+ }
+ 
+ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out) {
+-    /*** add the imu_ of the last frame-tail to the of current frame-head ***/
+-    auto v_imu = meas.imu_;
+-    v_imu.push_front(last_imu_);
+-    const double &imu_end_time = v_imu.back()->timestamp;
+-
+-    const double &pcl_beg_time = meas.lidar_begin_time_;
+-    const double &pcl_end_time = meas.lidar_end_time_;
+-
+-    /*** Initialize IMU pose ***/
+-    auto imu_state = kf_state.GetX();
+-    imu_pose_.clear();
+-    imu_pose_.emplace_back(0.0, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix());
+-
+-    /*** forward propagation at each imu_ point ***/
+-    Vec3d angvel_avr, acc_avr, acc_imu, vel_imu, pos_imu;
+-    Mat3d R_imu;
+-
+-    double dt = 0;
+-    Vec3d acc = Vec3d::Zero();
+-    Vec3d gyro = Vec3d::Zero();
+-
+-    if (use_imu_filter_) {
+-        for (auto &imu : v_imu) {
+-            auto imu_f = filter_.Filter(*imu);
+-            *imu = imu_f;
++    const double begin = meas.lidar_begin_time_;
++    const double end = meas.lidar_end_time_;
++    const auto &x = kf_state.GetX();
++    if (!meas.scan_ || meas.scan_->empty() || !(end > x.timestamp_)) return;
++
++    // Retain a short trajectory in acquisition time. The tail of the previous
++    // revolution can arrive with the next one. Rebase the retained poses on
++    // the last LiDAR correction so their relative motions stay continuous.
++    if (!imu_pose_.empty()) {
++        const auto last = imu_pose_.back();
++        const Mat3d R = x.rot_.matrix() * last.rot.transpose();
++        for (auto &p : imu_pose_) {
++            p.pos = x.pos_ + R * (p.pos - last.pos);
++            p.rot = R * p.rot;
+         }
+     }
+-
+-    for (auto it_imu = v_imu.begin(); it_imu < (v_imu.end() - 1); it_imu++) {
+-        auto &&head = *(it_imu);
+-        auto &&tail = *(it_imu + 1);
+-
+-        if (tail->timestamp < last_lidar_end_time_) {
+-            continue;
+-        }
+-
+-        angvel_avr = .5 * (head->angular_velocity + tail->angular_velocity);
+-        acc_avr = .5 * (head->linear_acceleration + tail->linear_acceleration);
+-
+-        acc_avr = acc_avr * G_m_s2 / mean_acc_.norm();  // - state_inout.ba;
+-
+-        if (head->timestamp < last_lidar_end_time_) {
+-            dt = tail->timestamp - last_lidar_end_time_;
++    auto append = [&] {
++        imu_pose_.emplace_back(x.timestamp_, Vec3d::Zero(), Vec3d::Zero(), x.vel_, x.pos_, x.rot_.matrix());
++    };
++    if (imu_pose_.empty()) append();
++    Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
++    Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
++    Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
++    Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
++
++    // Integrate only the portion not already covered by the previous scan.
++    // Filter a single implausible impulse using its two neighbours, without
++    // delaying legitimate turns or rewriting shared IMU messages.
++    constexpr double max_step = max_imu_interval;
++    IMU prev = *last_imu_;
++    double missing = 0;
++    const double scale = G_m_s2 / mean_acc_.norm();
++    auto advance = [&](double t, const IMU &sample, bool gap) {
++        const double dt = t - x.timestamp_;
++        if (dt <= 0) return;
++        if (gap) {
++            kf_state.Coast(dt, angvel_last_);
++            angvel_last_ *= std::exp(-dt / 0.18);
++            missing += dt;
+         } else {
+-            dt = tail->timestamp - head->timestamp;
++            const Vec3d w = (prev.angular_velocity + sample.angular_velocity) * 0.5;
++            const Vec3d a = (prev.linear_acceleration + sample.linear_acceleration) * (0.5 * scale);
++            kf_state.Predict(dt, Q_, w, a);
++            angvel_last_ = w - x.bg_;
+         }
+-
+-        acc = acc_avr;
+-        gyro = angvel_avr;
+-
+-        if (dt > 0.1) {
+-            LOG(ERROR) << "get abnormal dt: " << dt;
+-            kf_state.SetTime((*it_imu)->timestamp);
+-            break;
+-        }
+-
+-        Q_.block<3, 3>(0, 0).diagonal() = cov_gyr_;
+-        Q_.block<3, 3>(3, 3).diagonal() = cov_acc_;
+-        Q_.block<3, 3>(6, 6).diagonal() = cov_bias_gyr_;
+-        Q_.block<3, 3>(9, 9).diagonal() = cov_bias_acc_;
+-        kf_state.Predict(dt, Q_, gyro, acc);
+-
+-        // LOG(INFO) << "gyro: " << gyro.transpose() << ", dt: " << dt;
+-
+-        // LOG(INFO) << "acc: " << acc.transpose() << " grav: " << kf_state.GetX().grav_.vec_.norm()
+-        //           << ", vel: " << kf_state.GetX().vel_.transpose() << ", dt: " << dt;
+-
+-        /* save the poses at each IMU measurements */
+-        imu_state = kf_state.GetX();
+-        angvel_last_ = angvel_avr - imu_state.bg_;
+-        acc_s_last_ = imu_state.rot_ * (acc_avr - imu_state.ba_);
+-        for (int i = 0; i < 3; i++) {
+-            acc_s_last_[i] += imu_state.grav_[i];
+-        }
+-        if (kf_state.ConstantVelocity()) {
+-            // Deskew with the same translational model used by prediction.
+-            acc_s_last_.setZero();
++        kf_state.SetTime(t);
++        append();
++    };
++    for (size_t i = 0; i < meas.imu_.size(); ++i) {
++        IMU current = *meas.imu_[i];
++        if (current.timestamp <= prev.timestamp || current.timestamp > end) continue;
++        const bool gap = current.timestamp - prev.timestamp > max_step;
++        if (use_imu_filter_ && !gap && i + 1 < meas.imu_.size()) {
++            const auto &next = *meas.imu_[i + 1];
++            const double h = next.timestamp - current.timestamp;
++            if (h > 0 && h < max_step) {
++                const Vec3d center = 0.5 * (prev.angular_velocity + next.angular_velocity);
++                const double variation = (prev.angular_velocity - next.angular_velocity).norm();
++                if ((current.angular_velocity - center).norm() > 0.8 + 2.0 * variation)
++                    current.angular_velocity = center;
++            }
+         }
+-
+-        double &&offs_t = tail->timestamp - pcl_beg_time;
+-        imu_pose_.emplace_back(
+-            Pose6D(offs_t, acc_s_last_, angvel_last_, imu_state.vel_, imu_state.pos_, imu_state.rot_.matrix()));
++        advance(current.timestamp, current, gap);
++        prev = current;
+     }
+-
+-    /*** calculated the pos and attitude prediction at the frame-end ***/
+-    double note = pcl_end_time > imu_end_time ? 1.0 : -1.0;
+-    dt = note * (pcl_end_time - imu_end_time);
+-    kf_state.Predict(dt, Q_, gyro, acc);
+-
+-    imu_state = kf_state.GetX();
+-    last_imu_ = meas.imu_.back();
+-    last_lidar_end_time_ = pcl_end_time;
+-
+-    /*** sort point clouds by offset time ***/
++    advance(end, prev, end - prev.timestamp > max_step);
++    if (missing > 0) LOG(INFO) << "Coasting during IMU gap, seconds: " << missing;
++    last_imu_.reset(new IMU(prev));
++    last_lidar_end_time_ = end;
++
++    // Linear position and SO(3) interpolation between propagated poses.
++    // Use each point exactly once, including boundary points. No extrapolation
++    // across the start of initialization and no constant-height assumption.
+     pcl_out = meas.scan_;
+-    std::sort(pcl_out->points.begin(), pcl_out->points.end(),
+-              [](const PointType &p1, const PointType &p2) { return p1.timestamp < p2.timestamp; });
+-
+-    /*** undistort each lidar point (backward propagation) ***/
+-    if (pcl_out->empty()) {
+-        return;
+-    }
+-
+-    auto it_pcl = pcl_out->points.end() - 1;
+-    for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
+-        auto head = it_kp - 1;
+-        auto tail = it_kp;
+-        R_imu = (head->rot);
+-        vel_imu = (head->vel);
+-        pos_imu = (head->pos);
+-        acc_imu = (tail->acc);
+-        angvel_avr = (tail->gyr);
+-
+-        for (; it_pcl->timestamp / double(1000) > head->offset_time; it_pcl--) {
+-            dt = it_pcl->timestamp / double(1000) - head->offset_time;
+-
+-            /* Transform to the 'end' frame, using only the rotation
+-             * Note: Compensation direction is INVERSE of Frame's moving direction
+-             * So if we want to compensate a point at timestamp-i to the frame-e
+-             * p_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
+-            Mat3d R_i(R_imu * math::exp(angvel_avr, dt).matrix());
+-
+-            Vec3d P_i(it_pcl->x, it_pcl->y, it_pcl->z);
+-            Vec3d T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos_);
+-            Vec3d p_compensate = imu_state.offset_R_lidar_.inverse() *
+-                                 (imu_state.rot_.inverse() *
+-                                      (R_i * (imu_state.offset_R_lidar_ * P_i + imu_state.offset_t_lidar_) + T_ei) -
+-                                  imu_state.offset_t_lidar_);  // not accurate!
+-
+-            // save Undistorted points and their rotation
+-            it_pcl->x = p_compensate(0);
+-            it_pcl->y = p_compensate(1);
+-            it_pcl->z = p_compensate(2);
+-
+-            if (it_pcl == pcl_out->points.begin()) {
+-                break;
+-            }
++    auto &points = pcl_out->points;
++    std::sort(points.begin(), points.end(),
++              [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
++    const Mat3d Ril = x.offset_R_lidar_.matrix();
++    const Mat3d to_end = Ril.transpose() * x.rot_.matrix().transpose();
++    size_t j = 1, cached = 0, n = 0;
++    Vec3d rotvec = Vec3d::Zero();
++    for (auto point : points) {
++        const double t = begin + point.timestamp * 1e-3;
++        if (!std::isfinite(t) || t < imu_pose_.front().offset_time || t > end + 1e-6) continue;
++        while (j + 1 < imu_pose_.size() && imu_pose_[j].offset_time < t) ++j;
++        const auto &a = imu_pose_[j - 1];
++        const auto &b = imu_pose_[j];
++        if (j != cached) {
++            rotvec = SO3(a.rot.transpose() * b.rot).log();
++            cached = j;
+         }
++        const double u = std::clamp((t - a.offset_time) / (b.offset_time - a.offset_time), 0., 1.);
++        const Vec3d body = Ril * ToVec3d(point) + x.offset_t_lidar_;
++        const Vec3d delta = a.pos + u * (b.pos - a.pos) - x.pos_;
++        const Vec3d moved = a.rot * (SO3::exp(rotvec * u) * body);
++        point.getVector3fMap() = (to_end * (moved + delta) - Ril.transpose() * x.offset_t_lidar_).cast<float>();
++        points[n++] = point;
+     }
++    pcl_out->resize(n);
++    // Keep a bracketing pose just before the retention horizon.
++    size_t discard = 0;
++    while (discard + 1 < imu_pose_.size() && imu_pose_[discard + 1].offset_time < end - 0.5) ++discard;
++    imu_pose_.erase(imu_pose_.begin(), imu_pose_.begin() + discard);
+ }
+ 
+ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
+-    if (meas.imu_.empty()) {
++    scan.reset();
++    if (imu_need_init_ && meas.imu_.empty()) {
+         return;
+     }
+ 
+     if (imu_need_init_) {
+         /// The very first lidar frame
+         IMUInit(meas, kf_state, init_iter_num_);
++        if (b_first_frame_) return;
+ 
+         imu_need_init_ = true;
+ 
+diff --git a/src/core/lio/laser_mapping.cc b/src/core/lio/laser_mapping.cc
+index ce7fd1a..8b8964c 100644
+--- a/src/core/lio/laser_mapping.cc
++++ b/src/core/lio/laser_mapping.cc
+@@ -152,18 +152,15 @@ void LaserMapping::ProcessIMU(const lightning::IMUPtr &imu) {
+     double timestamp = imu->timestamp;
+ 
+     UL lock(mtx_buffer_);
+-    if (timestamp < last_timestamp_imu_) {
+-        LOG(WARNING) << "imu loop back, clear buffer";
+-        imu_buffer_.clear();
++    if (!std::isfinite(timestamp) || timestamp <= last_timestamp_imu_ ||
++        !imu->linear_acceleration.allFinite() || !imu->angular_velocity.allFinite()) {
++        LOG_EVERY_N(WARNING, 100) << "Discard invalid or out-of-order IMU sample";
++        return;
+     }
+ 
+     if (p_imu_->IsIMUInited() && !flg_first_scan_) {
+         /// 更新最新imu状态
+-        const double dt = timestamp - kf_imu_.GetX().timestamp_;
+-        if (dt > 0) {
+-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+-            kf_imu_.SetTime(timestamp);
+-        }
++        p_imu_->PredictLatest(kf_imu_, *imu);
+ 
+         // LOG(INFO) << "newest wrt lidar: " << timestamp - kf_.GetX().timestamp_;
+ 
+@@ -203,7 +200,7 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+     const bool imu_was_initialized = p_imu_->IsIMUInited();
+     p_imu_->Process(measures_, kf_, scan_undistort_);
+ 
+-    if (scan_undistort_->empty() || (scan_undistort_ == nullptr)) {
++    if (!scan_undistort_ || scan_undistort_->empty()) {
+         if (imu_was_initialized) LOG(WARNING) << "No point, skip this scan!";
+         else LOG(INFO) << "Initializing IMU; waiting for the first deskewed scan";
+         return false;
+@@ -269,6 +266,30 @@ bool LaserMapping::RunSynchronized(const MeasureGroup& input) {
+         cur_pts = scan_down_body_->size();
+     }
+ 
++    // A short, detailed view is valuable for constraining motion. Long
++    // sequences of dense scans can starve the IMU queue on one core.
++    // Spend up to 5000 correspondences per correction on average, banking
++    // at most five unused budgets. Apply identically to offline and live
++    // scans, independent of route, pose, host speed or callback order.
++    if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
++        constexpr int allowance = 5000;
++        const int available = allowance + match_credit_;
++        const int keep = std::min(cur_pts, available);
++        match_credit_ = std::min(5 * allowance, available - keep);
++        if (keep < cur_pts) {
++            // Midpoints of disjoint bins in voxel order. j >= i, so no
++            // unvisited centroid is overwritten. Retain full keyframe data.
++            auto& points = scan_down_body_->points;
++            for (int i = 0; i < keep; ++i) {
++                const size_t j = ((size_t(i) * 2 + 1) * cur_pts) / (2 * keep);
++                points[i] = points[j];
++            }
++            scan_down_body_->resize(keep);
++            LOG(INFO) << "Matching budget: " << cur_pts << " -> " << keep;
++            cur_pts = keep;
++        }
++    }
++
+     scan_down_world_->resize(cur_pts);
+     nearest_points_.resize(cur_pts);
+ 
+@@ -340,11 +361,7 @@ void LaserMapping::UpdateIMUPrediction() {
+     // from the preceding IMU timestamp would integrate that partial span twice.
+     kf_imu_.SetTime(lidar_end_time_);
+     for (const auto &imu : imu_buffer_) {
+-        const double dt = imu->timestamp - kf_imu_.GetX().timestamp_;
+-        if (dt > 0) {
+-            kf_imu_.Predict(dt, p_imu_->Q_, imu->angular_velocity, imu->linear_acceleration);
+-            kf_imu_.SetTime(imu->timestamp);
+-        }
++        p_imu_->PredictLatest(kf_imu_, *imu);
+     }
+ }
+ 
+@@ -383,7 +400,32 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
+         [&, this]() {
+             scan_count_++;
+             double timestamp = ToSec(msg->header.stamp);
+-            if (timestamp < last_timestamp_lidar_) {
++            CloudPtr cloud(new PointCloudType());
++            preprocess_->Process(msg, cloud);
++            if (!cloud || cloud->empty()) return;
++
++            if (preprocess_->GetLidarType() == LidarType::ROBOSENSE) {
++                // Several sweeps can be interleaved in a single message.
++                // A late header is not a stale scan if fresh returns are present.
++                auto &points = cloud->points;
++                const auto bounds = std::minmax_element(points.begin(), points.end(),
++                    [](const PointType &a, const PointType &b) { return a.timestamp < b.timestamp; });
++                const double first_ms = bounds.first->timestamp;
++                const double end = timestamp + 1e-3 * bounds.second->timestamp;
++                if (!std::isfinite(end) || end <= newest_point_time_) {
++                    LOG(WARNING) << "Discard stale RoboSense scan";
++                    return;
++                }
++                if (timestamp < last_timestamp_lidar_) {
++                    LOG(INFO) << "RoboSense overlap with new returns, header dt: " << timestamp - last_timestamp_lidar_;
++                }
++                newest_point_time_ = end;
++                // Use the earliest return as origin and expose the true end to
++                // SyncPackages. Per-point acquisition times remain unchanged.
++                std::iter_swap(bounds.second, points.end() - 1);
++                for (auto &point : points) point.timestamp -= first_ms;
++                timestamp += first_ms * 1e-3;
++            } else if (timestamp < last_timestamp_lidar_) {
+                 LOG(ERROR) << "lidar loop back, dt: " << timestamp - last_timestamp_lidar_;
+                 return;
+             }
+@@ -391,12 +433,9 @@ void LaserMapping::ProcessPointCloud2(const sensor_msgs::msg::PointCloud2::Share
+             LOG(INFO) << "get cloud at " << std::setprecision(14) << timestamp
+                       << ", latest imu: " << last_timestamp_imu_;
+ 
+-            CloudPtr cloud(new PointCloudType());
+-            preprocess_->Process(msg, cloud);
+-
+             lidar_buffer_.push_back(cloud);
+             time_buffer_.push_back(timestamp);
+-            last_timestamp_lidar_ = timestamp;
++            last_timestamp_lidar_ = ToSec(msg->header.stamp);
+         },
+         "Preprocess (Standard)");
+ }
+@@ -454,7 +493,9 @@ bool LaserMapping::SyncPackages() {
+         lidar_pushed_ = false;
+         LOG(ERROR) << "LiDAR synchronization queue overflow: check IMU input and timestamps";
+     }
+-    if (lidar_buffer_.empty() || imu_buffer_.empty()) {
++    const bool coast = p_imu_->IsIMUInited() && preprocess_->GetLidarType() == LidarType::ROBOSENSE &&
++                       lidar_buffer_.size() > 2;
++    if (lidar_buffer_.empty() || (imu_buffer_.empty() && !coast)) {
+         return false;
+     }
+ 
+@@ -463,7 +504,11 @@ bool LaserMapping::SyncPackages() {
+         measures_.scan_ = lidar_buffer_.front();
+         measures_.lidar_begin_time_ = time_buffer_.front();
+ 
+-        if (measures_.scan_->points.size() <= 1) {
++        if (preprocess_->GetLidarType() == LidarType::ROBOSENSE && !measures_.scan_->empty()) {
++            const double span = measures_.scan_->points.back().timestamp * 1e-3;
++            lidar_end_time_ = measures_.lidar_begin_time_ + span;
++            lidar_mean_scantime_ += (span - lidar_mean_scantime_) / ++scan_num_;
++        } else if (measures_.scan_->points.size() <= 1) {
+             LOG(WARNING) << "Too few input point cloud!";
+             lidar_end_time_ = measures_.lidar_begin_time_ + lidar_mean_scantime_;
+         } else if (measures_.scan_->points.back().timestamp / double(1000) < 0.5 * lidar_mean_scantime_) {
+@@ -481,21 +526,13 @@ bool LaserMapping::SyncPackages() {
+         lidar_pushed_ = true;
+     }
+ 
+-    if (last_timestamp_imu_ < lidar_end_time_) {
+-        return false;
+-    }
++    // Allow two scans for inter-topic delivery skew. After that, continue
++    // LiDAR corrections during an IMU interruption, without inventing samples.
++    if (last_timestamp_imu_ < lidar_end_time_ && !coast) return false;
+ 
+-    /*** push imu_ data, and pop from imu_ buffer ***/
+-    double imu_time = imu_buffer_.front()->timestamp;
+     measures_.imu_.clear();
+-    while ((!imu_buffer_.empty()) && (imu_time < lidar_end_time_)) {
+-        imu_time = imu_buffer_.front()->timestamp;
+-        if (imu_time > lidar_end_time_) {
+-            break;
+-        }
+-
++    while (!imu_buffer_.empty() && imu_buffer_.front()->timestamp <= lidar_end_time_) {
+         measures_.imu_.push_back(imu_buffer_.front());
+-
+         imu_buffer_.pop_front();
+     }
+ 
+diff --git a/src/core/lio/laser_mapping.h b/src/core/lio/laser_mapping.h
+index 041a52e..2d8d846 100644
+--- a/src/core/lio/laser_mapping.h
++++ b/src/core/lio/laser_mapping.h
+@@ -149,6 +149,8 @@ class LaserMapping {
+     std::vector<Keyframe::Ptr> all_keyframes_;
+     Keyframe::Ptr last_kf_ = nullptr;
+     int kf_id_ = 0;
++    // Unused matching capacity carried between successive LiDAR corrections.
++    int match_credit_ = 25000;
+ 
+     /// point clouds data
+     CloudPtr scan_undistort_{new PointCloudType()};   // scan after undistortion
+@@ -173,6 +175,7 @@ class LaserMapping {
+     bool keep_first_imu_estimation_ = false;    // 在没有建立地图前，是否要使用前几帧的IMU状态
+     double timediff_lidar_wrt_imu_ = 0.0;
+     double last_timestamp_lidar_ = 0;
++    double newest_point_time_ = -1.0;
+     double lidar_end_time_ = 0;
+     double last_timestamp_imu_ = -1.0;
+     double first_lidar_time_ = 0.0;
+diff --git a/src/core/lio/pointcloud_preprocess.cc b/src/core/lio/pointcloud_preprocess.cc
+index 3094389..b8f88f3 100644
+--- a/src/core/lio/pointcloud_preprocess.cc
++++ b/src/core/lio/pointcloud_preprocess.cc
+@@ -86,32 +86,22 @@ void PointCloudPreprocess::RoboSenseHandler(const sensor_msgs::msg::PointCloud2:
+ 
+     pcl::PointCloud<PointType> pl_orig;
+     pcl::fromROSMsg(*msg, pl_orig);
+-    int plsize = pl_orig.size();
+-    cloud_out_.reserve(plsize);
++    cloud_out_.reserve(pl_orig.size() / std::max(1, point_filter_num_) + 1);
+ 
+     double head_time = msg->header.stamp.sec + msg->header.stamp.nanosec / 1e9;
+ 
+-    for (int i = 0; i < pl_orig.points.size(); i++) {
+-        if (i % point_filter_num_ != 0) {
+-            continue;
+-        }
+-
+-        double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y +
+-                       pl_orig.points[i].z * pl_orig.points[i].z;
+-
+-        if (range < (blind_ * blind_)) {
+-            continue;
+-        }
+-
+-        PointType added_pt;
+-        added_pt.x = pl_orig.points[i].x;
+-        added_pt.y = pl_orig.points[i].y;
+-        added_pt.z = pl_orig.points[i].z;
+-        added_pt.intensity = pl_orig.points[i].intensity;
+-
+-        added_pt.timestamp = (pl_orig.points[i].timestamp - head_time) * 1e3;  //  / 1e6;  // curvature unit: ms
+-
+-        cloud_out_.points.push_back(added_pt);
++    for (size_t i = 0; i < pl_orig.size(); i += std::max(1, point_filter_num_)) {
++        const auto &raw = pl_orig.points[i];
++        const double offset = raw.timestamp - head_time;
++        const float range2 = raw.getVector3fMap().squaredNorm();
++        // Preserve overlapping sweeps, but reject nonfinite points and corrupt
++        // timestamps before sorting or advancing the synchronization watermark.
++        if (!std::isfinite(range2) || range2 < blind_ * blind_ || !std::isfinite(raw.intensity) ||
++            !std::isfinite(offset) || std::abs(offset) > 0.5) continue;
++        PointType pt = raw;
++        pt.data[3] = 1.0f;
++        pt.timestamp = offset * 1e3;
++        cloud_out_.points.push_back(pt);
+     }
+ 
+     cloud_out_.width = cloud_out_.size();
+diff --git a/src/core/localization/lidar_loc/lidar_loc.cc b/src/core/localization/lidar_loc/lidar_loc.cc
+index c81540c..e668947 100644
+--- a/src/core/localization/lidar_loc/lidar_loc.cc
++++ b/src/core/localization/lidar_loc/lidar_loc.cc
+@@ -1,3 +1,4 @@
++#include <array>
+ #include <algorithm>
+ #include <execution>
+ 
+@@ -67,6 +68,8 @@ bool LidarLoc::Init(const std::string& config_path) {
+     options_.filter_z_max_ = yaml.GetValue<double>("lidar_loc", "filter_z_max");
+     options_.filter_intensity_min_ = yaml.GetValue<double>("lidar_loc", "filter_intensity_min");
+     options_.filter_intensity_max_ = yaml.GetValue<double>("lidar_loc", "filter_intensity_max");
++    options_.check_tracking_structure_ =
++        YAML::LoadFile(config_path)["lidar_loc"]["check_tracking_structure"].as<bool>(false);
+     options_.lidar_loc_odom_th_ = yaml.GetValue<double>("lidar_loc", "lidar_loc_odom_th");
+ 
+     options_.init_with_fp_ = options_.allow_default_initialization_ && yaml.GetValue<bool>("lidar_loc", "init_with_fp");
+@@ -415,6 +418,19 @@ bool LidarLoc::UpdateGlobalMap() {
+         pcl_ndt_rough_ = ndt_rough;
+     }
+ 
++    if (options_.check_tracking_structure_) {
++        // Only loaded static tiles, in the same map frame as NDT.
++        CloudPtr background(new PointCloudType);
++        for (const auto& tile : map_->GetStaticCloud()) *background += *tile.second;
++        structure_map_.reset();
++        if (!background->empty()) {
++            auto cloud = VoxelGrid(background, 0.30f);
++            if (!cloud->empty()) {
++                structure_map_.reset(new pcl::KdTreeFLANN<PointType>);
++                structure_map_->setInputCloud(cloud);
++            }
++        }
++    }
+     if (options_.enable_icp_adjust_) {
+         ICPType::Ptr icp(new ICPType());
+         CloudPtr map_cloud = VoxelGrid(map_->GetAllMap(), 0.5f);
+@@ -451,6 +467,127 @@ void LidarLoc::SetInitialPose(SE3 init_pose) {
+     LOG(INFO) << "Set initial pose is: " << initial_pose_.translation().transpose();
+ }
+ 
++// Inspect the part of a relative correction that a planar road cannot
++// constrain. Use only the current scan, loaded static tiles and the last
++// synchronized odometry increment. Never turn a rejected match into a pose.
++void LidarLoc::CheckStructure(const PointCloudType& scan, const SE3& expected, double dt, SE3& pose) {
++    const Vec3d d = expected.translation()-pose.translation();
++    const double yaw = (expected.so3()*pose.so3().inverse()).log().z();
++    const double length = d.head<2>().norm();
++    if (dt <= 0. || dt > 0.6 || length < 0.08 || length > 3. || std::abs(yaw) > 0.15) return;
++    std::vector<Vec3d> rays;
++    for (const auto& pt : scan) {
++        const Vec3d v = pose.so3()*Vec3d(pt.x,pt.y,pt.z);
++        if (v.z() > -0.12 && v.z() < 9. && v.head<2>().squaredNorm() > 4. &&
++            v.head<2>().squaredNorm() < 50.*50.) rays.push_back(v);
++        if (rays.size() > 480) return;
++    }
++    UL guard(match_mutex_);
++    if (rays.size() < 8 || !structure_map_) return;
++    // Search the horizontal innovation. Keep NDT's roll, pitch and
++    // height. The bounded odometry preference is worth a few inliers,
++    // so repeatable structures can still overrule even a large jump.
++    auto candidate = [&](double a) {
++        return SE3(SO3::exp(Vec3d(0,0,a*yaw))*pose.so3(),
++                   pose.translation()+a*Vec3d(d.x(),d.y(),0.));
++    };
++    double best = -1., fraction = 0., raw_score = 0.;
++    std::vector<int> indices(1);
++    std::vector<float> distances(1);
++    for (double a : {0.,.25,.5,.75,1.}) {
++        const Vec3d origin = candidate(a).translation();
++        const Mat3d turn = SO3::exp(Vec3d(0,0,a*yaw)).matrix();
++        double score = 0.;
++        for (const auto& ray : rays) {
++            PointType p{};
++            p.getVector3fMap() = (origin+turn*ray).cast<float>();
++            if (structure_map_->nearestKSearch(p,1,indices,distances) == 1)
++                score += std::exp(-distances[0]/(.25*.25));
++        }
++        if (a == 0.) raw_score = score;
++        score -= 5.*std::min(1., (1.-a)*length/(dt*1.5));
++        if (score > best) { best = score; fraction = a; }
++    }
++    SE3 selected = candidate(fraction);
++    bool confirmed = false;
++    // A bad odometry seed and a local NDT optimum can lie on the same
++    // side of the correct structure. Vote for a bounded planar alternative
++    // using height-compatible points, then verify against all the rays.
++    if (length >= 0.18 && rays.size() <= 320) {
++        constexpr int side = 21, mid = side/2;
++        constexpr double pixel = 0.20, step = M_PI/180.;
++        using Grid = std::array<int, side*side>;
++        std::array<Grid,7> votes{};
++        const auto target = structure_map_->getInputCloud();
++        const Vec3d origin = pose.translation();
++        for (const auto& ray : rays) {
++            if (ray.z() < 0.02) continue;
++            PointType p{};
++            p.getVector3fMap() = (origin+ray).cast<float>();
++            const int count = structure_map_->radiusSearch(p,2.4+0.055*ray.norm(),indices,distances);
++            for (int k = -3; k <= 3; ++k) {
++                const Vec3d center = origin + SO3::exp(Vec3d(0,0,k*step))*ray;
++                for (int j=0; j<count; ++j) {
++                    const auto& pt = (*target)[indices[j]];
++                    if (std::abs(pt.z-center.z())>0.18) continue;
++                    const int u = mid+std::lround((pt.x-center.x())/pixel);
++                    const int v = mid+std::lround((pt.y-center.y())/pixel);
++                    if (u<1 || v<1 || u>=side-1 || v>=side-1) continue;
++                    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x)
++                        votes[k+3][(v+y)*side+u+x]+=(2-std::abs(x))*(2-std::abs(y));
++                }
++            }
++        }
++        const double threshold = std::max({best+6.,raw_score+6.,1.15*best});
++        double highest = threshold;
++        for (int k=-3; k<=3; ++k) {
++            const auto& hist = votes[k+3];
++            const auto top = std::max_element(hist.begin(),hist.end());
++            if (*top < 35) continue;
++            const int cell = top-hist.begin();
++            const Vec3d shift((cell%side-mid)*pixel,(cell/side-mid)*pixel,0.);
++            if (shift.norm()>2.0 || (shift-d).head<2>().norm()>2.) continue;
++            const SO3 rotation = SO3::exp(Vec3d(0,0,k*step));
++            double score = 0.;
++            std::array<bool,12> sectors{};
++            for (const auto& ray : rays) {
++                PointType p{};
++                p.getVector3fMap() = (origin+shift+rotation*ray).cast<float>();
++                if (structure_map_->nearestKSearch(p,1,indices,distances) != 1) continue;
++                score += std::exp(-distances[0]/(.25*.25));
++                if (distances[0] < .25*.25)
++                    sectors[(int(std::floor(std::atan2(ray.y(),ray.x())*6./M_PI))+12)%12]=true;
++            }
++            if (score>highest && std::count(sectors.begin(),sectors.end(),true)>=3) {
++                highest = score;
++                selected = SE3(rotation*pose.so3(),origin+shift);
++            }
++        }
++        if (highest > threshold) confirmed = true;
++        if (confirmed)
++            LOG(INFO) << "Structure recovery " << std::setprecision(16) << current_timestamp_
++                      << " score " << raw_score << " to " << highest;
++    }
++    LOG(INFO) << "Structure check " << std::setprecision(16) << current_timestamp_ << " "
++              << rays.size() << " " << raw_score << " " << best << " " << length << " " << fraction;
++    // A strong static match can describe the map well but be far away
++    // from the previous track. Limit only the planar innovation relative
++    // to odometry, never the measured velocity or the vertical estimate.
++    const Eigen::Vector2d innovation = (selected.translation()-expected.translation()).head<2>();
++    // With a separate peak verified in three or more azimuth sectors
++    // allow twice the correction rate, at most two coarse-map voxels.
++    const double budget = confirmed ? std::min(0.60, 3.0*dt) : 1.5*dt;
++    if (innovation.norm() > budget) {
++        const double gain = budget / innovation.norm();
++        selected.translation().head<2>() = expected.translation().head<2>() + gain*innovation;
++        const double dz = (expected.so3()*selected.so3().inverse()).log().z();
++        selected.so3() = SO3::exp(Vec3d(0.,0.,(1.-gain)*dz))*selected.so3();
++        LOG(INFO) << "Limited correction " << std::setprecision(16) << current_timestamp_
++                  << " from " << innovation.norm() << " to " << budget;
++    }
++    pose = selected;
++}
++
+ void LidarLoc::Align(const CloudPtr& input, double scan_end_time) {
+     // 输入必须非空
+     assert(input != nullptr);
+@@ -676,6 +813,10 @@ void LidarLoc::Align(const CloudPtr& input, double scan_end_time) {
+     //     LOG(INFO) << "adjust current pose to : " << current_pose_esti.translation().transpose();
+     // }
+ 
++    if (options_.check_tracking_structure_ && !options_.force_2d_ && loc_success_lo &&
++        current_lo_pose_set_ && last_lo_pose_set_ && !match_fail_count_) {
++        CheckStructure(*input, guess_from_lo, current_time-last_timestamp_, current_pose_esti);
++    }
+     current_abs_pose_ = current_pose_esti;
+     current_score_ = fitness_score;
+     double delta_rel_abs_pose = 0;
+diff --git a/src/core/localization/lidar_loc/lidar_loc.h b/src/core/localization/lidar_loc/lidar_loc.h
+index e205383..116f43e 100644
+--- a/src/core/localization/lidar_loc/lidar_loc.h
++++ b/src/core/localization/lidar_loc/lidar_loc.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <pcl/registration/icp.h>
++#include <pcl/kdtree/kdtree_flann.h>
+ #include <chrono>
+ #include <deque>
+ #include <iostream>
+@@ -46,6 +47,7 @@ class LidarLoc {
+         bool init_with_fp_ = true;                     // 是否使用功能点进行初始化
+         bool allow_default_initialization_ = true;    // Global mode must not fall back to the map origin.
+         bool enable_parking_static_ = false;           // 是否在静止时输出固定位置
++        bool check_tracking_structure_ = false;
+         bool enable_icp_adjust_ = false;               // 是否使用icp调整ndt匹配结果提高定位精度
+ 
+         /// 点云过滤
+@@ -197,6 +199,8 @@ class LidarLoc {
+     NDTType::Ptr pcl_ndt_ = nullptr;
+     NDTType::Ptr pcl_ndt_rough_ = nullptr;  // 粗分辨率
+ 
++    pcl::KdTreeFLANN<PointType>::Ptr structure_map_;
++    void CheckStructure(const PointCloudType& scan, const SE3& expected, double dt, SE3& pose);
+     using ICPType = pcl::IterativeClosestPoint<PointType, PointType>;
+     ICPType::Ptr pcl_icp_ = nullptr;
+ 
+diff --git a/src/core/loop_closing/facade_tracks.cc b/src/core/loop_closing/facade_tracks.cc
+new file mode 100644
+index 0000000..ea40c21
+--- /dev/null
++++ b/src/core/loop_closing/facade_tracks.cc
+@@ -0,0 +1,217 @@
++#include "core/loop_closing/facade_tracks.h"
++#include "core/graph/base_binary_edge.h"
++#include "core/robust_kernel/huber.h"
++#include "core/types/vertex_se3.h"
++
++#include <Eigen/Eigenvalues>
++#include <cmath>
++#include <random>
++
++namespace lightning {
++namespace {
++constexpr double deg = M_PI / 180.0;
++
++double Direction(const Vec3d& a, const Vec3d& b) {
++    return std::atan2(a.x()*b.y()-a.y()*b.x(), a.x()*b.x()+a.y()*b.y());
++}
++
++// Relative azimuth only. Leave translations, wall offsets, global heading
++// and the two tilt angles unobserved by this scalar measurement.
++class DirectionEdge : public miao::BaseBinaryEdge<1, double, miao::VertexSE3, miao::VertexSE3> {
++   public:
++    DirectionEdge(const Vec3d& a, const Vec3d& b) : a_(a), b_(b) {}
++    void ComputeError() override {
++        const auto na = static_cast<miao::VertexSE3*>(vertices_[0])->Estimate().so3() * a_;
++        const auto nb = static_cast<miao::VertexSE3*>(vertices_[1])->Estimate().so3() * b_;
++        error_[0] = std::remainder(Direction(na,nb)-measurement_, 2*M_PI);
++    }
++   private:
++    Vec3d a_, b_;
++};
++// Signed separation of two independently observed patches. Evaluating
++// both planes at their midpoint avoids privileging a single noisy normal.
++class OffsetEdge : public miao::BaseBinaryEdge<1, double, miao::VertexSE3, miao::VertexSE3> {
++   public:
++    OffsetEdge(const Vec3d& a,const Vec3d& b,const Vec3d& u,const Vec3d& v)
++        : a_(a), b_(b), u_(u), v_(v) {}
++    void ComputeError() override {
++        const auto t=static_cast<miao::VertexSE3*>(vertices_[0])->Estimate();
++        const auto s=static_cast<miao::VertexSE3*>(vertices_[1])->Estimate();
++        const Vec3d mean=0.5*(t.so3()*a_+s.so3()*b_);
++        error_[0]=mean.dot(t*u_-s*v_);
++    }
++   private:
++    Vec3d a_,b_,u_,v_;
++};
++}  // namespace
++
++bool FacadeTracks::Detect(Patch& patch) {
++    // Work on a single scan. The next scan is never part of this fit.
++    const auto pose = patch.kf->GetOptPose();
++    const Vec3d up = pose.so3().inverse() * Vec3d::UnitZ();
++    std::vector<Vec3d> samples;
++    for (const auto& pt : patch.kf->GetCloud()->points) {
++        const Vec3d x = ToVec3d(pt);
++        if (x.dot(up)>1.0 && x.squaredNorm()<48*48) samples.push_back(x);
++    }
++    if (samples.size()<150) return false;
++    std::mt19937 rng(371);
++    Vec3d n = Vec3d::Zero();
++    double d = 0;
++    int best = 0;
++    for (int i=0;i<360;++i) {
++        auto pick = [&]() { return samples[rng()%samples.size()]; };
++        const Vec3d a=pick(), b=pick(), c=pick();
++        Vec3d m=(a-b).cross(a-c);
++        if (m.squaredNorm()<4) continue;
++        m.normalize();
++        if (std::abs(m.dot(up))>0.13) continue;
++        const double range=m.dot(a);
++        int score=0;
++        for (const auto& x : samples) if (std::abs(m.dot(x)-range)<0.12) ++score;
++        if (score>best) {
++            d=range;
++            best=score;
++            n=m;
++        }
++    }
++    if (best<95) return false;
++    for (int i=0;i<4;++i) {
++        int count=0;
++        Vec3d mean = Vec3d::Zero();
++        Mat3d cov = Mat3d::Zero();
++        for (const auto& x : samples) {
++            if (std::abs(n.dot(x)-d)>(i==0?0.12:0.08)) continue;
++            ++count;
++            mean+=x;
++            cov.noalias()+=x*x.transpose();
++        }
++        if (count<80 || size_t(count)*14<samples.size()) return false;
++        mean/=count;
++        cov=cov/count-mean*mean.transpose();
++        Eigen::SelfAdjointEigenSolver<Mat3d> eig(cov);
++        if (eig.info()!=Eigen::Success || eig.eigenvalues()[1]<0.64) return false;
++        n=eig.eigenvectors().col(0);
++        d=n.dot(mean);
++        const Vec3d along=up.cross(n);
++        patch.normal=n;
++        patch.center=mean;
++        patch.span=std::sqrt(std::max(0.,along.dot(cov*along)));
++        patch.count=count;
++    }
++    return patch.span>=2.8 && std::abs(n.dot(up))<0.095;
++}
++
++bool FacadeTracks::Add(const Keyframe::Ptr& kf, miao::Optimizer& graph) {
++    if (kf->GetID()%2!=0 || !kf->GetCloud()) return false;
++    Patch cur;
++    cur.kf=kf;
++    if (!Detect(cur)) return false;
++    if (patches_.size()>=180) patches_.erase(patches_.begin());
++    patches_.push_back(cur);
++    const auto anchor=kf->GetOptPose();
++    const Vec3d n=anchor.so3()*cur.normal;
++    const Vec3d c=anchor*cur.center;
++    std::vector<Patch*> parallel, transverse;
++    for (auto& p : patches_) {
++        const auto t=p.kf->GetOptPose();
++        if ((t*p.center-c).norm()>155) continue;
++        const double a=Direction(n,t.so3()*p.normal);
++        if (std::abs(std::remainder(a,M_PI/2))>3.5*deg) continue;
++        (std::abs(std::cos(a))>0.7?parallel:transverse).push_back(&p);
++    }
++    // Only enable the soft architectural prior after independent repeated
++    // views of both axes. No fixed rectangle, side length or map location.
++    if (parallel.size()<4 || transverse.size()<4) return false;
++    bool added=false;
++    auto link=[&](std::vector<Patch*>& group, std::vector<Patch*>& refs) {
++        for (Patch* p : group) {
++            if (p->linked) continue;
++            const auto a=p->kf->GetOptPose();
++            const auto m=a.so3()*p->normal;
++            int count=0;
++            for (size_t j : {refs.size()/5, refs.size()/2, refs.size()*4/5}) {
++                Patch* other=refs[j];
++                const auto b=other->kf->GetOptPose();
++                const double angle=Direction(m,b.so3()*other->normal);
++                if (std::abs(std::abs(angle)-M_PI/2)>3.5*deg) continue;
++                // The incremental solver stores one cross block per pair.
++                const auto va=graph.GetVertex(p->kf->GetID());
++                const auto vb=graph.GetVertex(other->kf->GetID());
++                bool duplicate=false;
++                for (auto* old : va->GetEdges()) {
++                    if (old->GetVertices().size()==2 &&
++                        (old->GetVertex(0)==vb.get() || old->GetVertex(1)==vb.get())) {
++                        duplicate=true;
++                        break;
++                    }
++                }
++                if (duplicate) continue;
++                auto edge=std::make_shared<DirectionEdge>(p->normal,other->normal);
++                edge->SetVertex(0,graph.GetVertex(p->kf->GetID()));
++                edge->SetVertex(1,graph.GetVertex(other->kf->GetID()));
++                edge->SetMeasurement(std::copysign(M_PI/2,angle));
++                const double noise=0.32*deg;
++                edge->SetInformation(Mat1d::Identity()/(noise*noise));
++                auto rk=std::make_shared<miao::RobustKernelHuber>();
++                rk->SetDelta(1.5);
++                edge->SetRobustKernel(rk);
++                graph.AddEdge(edge);
++                ++count;
++            }
++            if (count>0) {
++                p->linked=true;
++                added=true;
++                LOG(INFO)<<"Facade support kf="<<p->kf->GetID()<<" points="<<p->count
++                         <<" span="<<p->span<<" ties="<<count;
++            }
++        }
++    };
++    link(parallel,transverse);
++    link(transverse,parallel);
++    // Use the two one-sided predictions as a gate. Nearby parallel
++    // setbacks remain independent. Require a consistent viewing side.
++    if (patches_.back().linked) {
++        Patch* mate=nullptr;
++        double quality=0., sign=1.;
++        for (auto* p : parallel) {
++            if (!p->linked || p->kf->GetID()+8>=kf->GetID()) continue;
++            const auto t=p->kf->GetOptPose();
++            const Vec3d m=t.so3()*p->normal;
++            const Vec3d d=t*p->center-c;
++            const double s=n.dot(m)>0?1.:-1.;
++            if (s*n.dot(m)<std::cos(2.0*deg) || d.norm()>95.) continue;
++            if ((n.dot(anchor.translation()-c)*n.dot(t.translation()-t*p->center))<0.) continue;
++            if (std::max(std::abs(n.dot(d)),std::abs(m.dot(d)))>1.20) continue;
++            if (std::abs((n+s*m).dot(d))>1.65) continue;
++            const double q=std::min(8.,p->span)*std::min(65.,d.norm()+5.)/
++                           (1.+0.5*std::abs((n-s*m).dot(d)));
++            if (q>quality) {
++                quality=q;
++                mate=p;
++                sign=s;
++            }
++        }
++        if (mate) {
++            const auto va=graph.GetVertex(mate->kf->GetID());
++            const auto vb=graph.GetVertex(kf->GetID());
++            for (auto* old : va->GetEdges()) {
++                if (old->GetVertices().size()==2 &&
++                    (old->GetVertex(0)==vb.get() || old->GetVertex(1)==vb.get())) return added;
++            }
++            auto e=std::make_shared<OffsetEdge>(sign*mate->normal,cur.normal,mate->center,cur.center);
++            e->SetVertex(0,va);
++            e->SetVertex(1,vb);
++            e->SetMeasurement(0.);
++            e->SetInformation(Mat1d::Identity()/(0.12*0.12));
++            auto rk=std::make_shared<miao::RobustKernelHuber>();
++            rk->SetDelta(1.5);
++            e->SetRobustKernel(rk);
++            graph.AddEdge(e);
++            LOG(INFO)<<"Wall tie "<<mate->kf->GetID()<<" to "<<kf->GetID();
++            added=true;
++        }
++    }
++    return added;
++}
++}  // namespace lightning
+diff --git a/src/core/loop_closing/facade_tracks.h b/src/core/loop_closing/facade_tracks.h
+new file mode 100644
+index 0000000..795269b
+--- /dev/null
++++ b/src/core/loop_closing/facade_tracks.h
+@@ -0,0 +1,23 @@
++#pragma once
++#include "common/keyframe.h"
++#include "core/graph/optimizer.h"
++
++namespace lightning {
++
++// Scan-local observations, never world-coordinate landmarks.
++class FacadeTracks {
++   public:
++    bool Add(const Keyframe::Ptr& kf, miao::Optimizer& graph);
++   private:
++    struct Patch {
++        Keyframe::Ptr kf;
++        Vec3d normal;
++        Vec3d center;
++        double span;
++        int count;
++        bool linked = false;
++    };
++    bool Detect(Patch& patch);
++    std::vector<Patch> patches_;
++};
++}  // namespace lightning
+diff --git a/src/core/loop_closing/far_motion.cc b/src/core/loop_closing/far_motion.cc
+new file mode 100644
+index 0000000..7622100
+--- /dev/null
++++ b/src/core/loop_closing/far_motion.cc
+@@ -0,0 +1,167 @@
++#include "core/loop_closing/far_motion.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <unordered_set>
++#include <vector>
++
++namespace lightning {
++namespace {
++constexpr int limit = 600;
++constexpr double degree = 0.017453292519943295;
++struct Sample { double x,y,z; };
++struct Pair { int i,j; double dx,dy,zz; };
++struct Trial {
++    double x=0., y=0., yaw=0., score=0.;
++    int count=0, cells=0, sectors=0;
++    double spread=0.;
++};
++
++// Keep the same samples under all hypotheses. Height and range are relative
++// to each sensor, before moving either cloud to the common origin.
++bool Extract(const PointCloudType& cloud, const Mat3d& axes, const Vec3d& offset,
++             std::vector<Sample>& out) {
++    std::unordered_set<int> seen;
++    seen.reserve(limit*2);
++    for (const auto& pt : cloud) {
++        const Vec3d q=ToVec3d(pt), p=axes*q;
++        const double rr=p.x()*p.x()+p.y()*p.y();
++        if (!(p.z()>-0.05 && p.z()<10 && rr>64 && rr<55*55)) continue;
++        const int key=(int(std::floor(q.x()/0.22))*1024+int(std::floor(q.y()/0.22)))*1024
++                      +int(std::floor(q.z()/0.22));
++        if (!seen.insert(key).second) continue;
++        const Vec3d v=p+offset;
++        out.push_back({v.x(),v.y(),v.z()});
++        if (out.size()>limit) return false;
++    }
++    return out.size()>=24;
++}
++
++double Median(std::vector<double>& x) {
++    auto it=x.begin()+x.size()/2;
++    std::nth_element(x.begin(),it,x.end());
++    return x.size()%2 ? *it : 0.5*(*it+*std::max_element(x.begin(),it));
++}
++
++// Nearest in both directions. One dense reflector must not explain an
++// arbitrary number of measurements. Use the same score at the unmodified seed.
++Trial Check(const std::vector<Pair>& pairs, const std::vector<Sample>& src,
++            double x, double y, double yaw, bool refine) {
++    std::array<double,limit> ds,dt;
++    std::array<int,limit> is,it;
++    std::vector<double> xs,ys;
++    for (int round=refine?4:0; round>=0; --round) {
++        const double cutoff=round ? .40*.40 : .30*.30;
++        ds.fill(cutoff); dt.fill(cutoff); is.fill(-1); it.fill(-1);
++        for (int k=0;k<int(pairs.size());++k) {
++            const auto& p=pairs[k];
++            const double u=p.dx-x, v=p.dy-y, d=u*u+v*v+p.zz;
++            if (d<dt[p.i]) { dt[p.i]=d; it[p.i]=k; }
++            if (d<ds[p.j]) { ds[p.j]=d; is[p.j]=k; }
++        }
++        xs.clear(); ys.clear();
++        Trial r;
++        r.x=x; r.y=y; r.yaw=yaw;
++        std::unordered_set<int> cells;
++        std::array<bool,24> sectors{};
++        double ax=0., ay=0.;
++        for (int j=0;j<int(src.size());++j) {
++            int k=is[j];
++            if (k<0 || it[pairs[k].i]!=k) continue;
++            const auto& a=pairs[k];
++            if (round) { xs.push_back(a.dx); ys.push_back(a.dy); continue; }
++            const auto& p=src[j];
++            cells.insert(int(std::floor(p.x/1.5))*128+int(std::floor(p.y/1.5)));
++            const double angle=std::atan2(p.y,p.x);
++            sectors[(int(std::floor(angle/(15*degree)))+24)%24]=true;
++            const double radius=std::hypot(p.x,p.y);
++            ax+=p.x/radius; ay+=p.y/radius;
++            r.score+=std::exp(-ds[j]/(.23*.23));
++            ++r.count;
++        }
++        if (!round) {
++            r.cells=int(cells.size());
++            r.sectors=int(std::count(sectors.begin(),sectors.end(),true));
++            if (r.count) r.spread=1.-std::hypot(ax,ay)/r.count;
++            return r;
++        }
++        if (xs.size()<6) return {};
++        const double nx=Median(xs), ny=Median(ys);
++        if (std::hypot(nx-x,ny-y)<.006) round=1;
++        x=nx; y=ny;
++    }
++    return {};
++}
++}  // namespace
++
++bool RefineFarMotion(const PointCloudType& previous, const PointCloudType& current,
++                     const Vec3d& up, SE3& relative) {
++    if (!relative.matrix().allFinite() || !up.allFinite() ||
++        std::abs(up.squaredNorm()-1.)>.02 || relative.translation().norm()>6.) return false;
++    const Vec3d z=up.normalized();
++    const Vec3d ref=std::abs(z.x())<.9 ? Vec3d(1,0,0) : Vec3d(0,1,0);
++    const Vec3d x=(ref-z*ref.dot(z)).normalized(), y=z.cross(x);
++    Mat3d axes;
++    axes.row(0)=x.transpose(); axes.row(1)=y.transpose(); axes.row(2)=z.transpose();
++    std::vector<Sample> a,b;
++    if (!Extract(previous,axes,-axes*relative.translation(),a) ||
++        !Extract(current,axes*relative.so3().matrix(),Vec3d::Zero(),b)) return false;
++
++    // Enumerate plausible pairs once. Even at maximum yaw the furthest
++    // point moves less than 0.73 m. Dense/repetitive scenes have a hard cap.
++    std::vector<Pair> candidates;
++    for (int i=0;i<int(a.size());++i) for (int j=0;j<int(b.size());++j) {
++        const double u=a[i].x-b[j].x,v=a[i].y-b[j].y,w=a[i].z-b[j].z;
++        if (std::abs(w)>.4 || u*u+v*v>3.2*3.2) continue;
++        candidates.push_back({i,j,u,v,w*w});
++        if (candidates.size()>22000) return false;
++    }
++    const Trial initial=Check(candidates,b,0.,0.,0.,false);
++    if (initial.count>.30*std::min(a.size(),b.size())) return false;
++
++    constexpr int n=41, center=n/2;
++    constexpr double step=.125;
++    std::vector<Trial> trials;
++    std::vector<Pair> pairs;
++    pairs.reserve(candidates.size());
++    for (int q : {0,-1,1,-2,2,-3,3}) {
++        const double yaw=q*.25*degree,c=std::cos(yaw),s=std::sin(yaw);
++        std::array<int,n*n> votes{};
++        pairs.clear();
++        for (const auto& p : candidates) {
++            const auto& v=b[p.j];
++            const double u=p.dx+(1.-c)*v.x+s*v.y, w=p.dy+(1.-c)*v.y-s*v.x;
++            if (u*u+w*w>2.45*2.45) continue;
++            pairs.push_back({p.i,p.j,u,w,p.zz});
++            if (p.zz>.22*.22) continue;
++            int col=center+int(std::lround(u/step)),row=center+int(std::lround(w/step));
++            if (col<2 || row<2 || col>=n-2 || row>=n-2) continue;
++            for (int r=-2;r<=2;++r) for (int k=-2;k<=2;++k)
++                votes[(row+r)*n+col+k]+=(3-std::abs(r))*(3-std::abs(k));
++        }
++        for (int peak=0;peak<7;++peak) {
++            const auto top=std::max_element(votes.begin(),votes.end());
++            if (*top<24) break;
++            const int ix=int(top-votes.begin())%n, iy=int(top-votes.begin())/n;
++            for (int r=std::max(0,iy-3);r<=std::min(n-1,iy+3);++r)
++                for (int k=std::max(0,ix-3);k<=std::min(n-1,ix+3);++k) votes[r*n+k]=0;
++            Trial t=Check(pairs,b,(ix-center)*step,(iy-center)*step,yaw,true);
++            t.score*=1.-.015*std::abs(q);
++            trials.push_back(t);
++        }
++    }
++    if (trials.empty()) return false;
++    auto best=*std::max_element(trials.begin(),trials.end(),
++                                [](const Trial& l,const Trial& r){return l.score<r.score;});
++    const double length=std::hypot(best.x,best.y);
++    if (length<.20 || length>2. || best.count<48 || best.cells<12 ||
++        best.sectors<3 || best.spread<.040 || best.count<initial.count+5 ||
++        best.score<std::max(initial.score*1.40,initial.score+3.0)) return false;
++    for (const auto& t : trials)
++        if (std::hypot(t.x-best.x,t.y-best.y)>.55 && t.score>.91*best.score) return false;
++    const Vec3d corrected=relative.translation()+best.x*x+best.y*y;
++    relative=SE3(SO3::exp(z*best.yaw)*relative.so3(),corrected);
++    return true;
++}
++}  // namespace lightning
+diff --git a/src/core/loop_closing/far_motion.h b/src/core/loop_closing/far_motion.h
+new file mode 100644
+index 0000000..412b8d1
+--- /dev/null
++++ b/src/core/loop_closing/far_motion.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include "common/point_def.h"
++
++namespace lightning {
++// The input maps current into previous. On rejection relative is unchanged.
++bool RefineFarMotion(const PointCloudType& previous, const PointCloudType& current,
++                     const Vec3d& up, SE3& relative);
++}  // namespace lightning
+diff --git a/src/core/loop_closing/layer_fit.cc b/src/core/loop_closing/layer_fit.cc
+new file mode 100644
+index 0000000..e76d891
+--- /dev/null
++++ b/src/core/loop_closing/layer_fit.cc
+@@ -0,0 +1,187 @@
++#include "layer_fit.h"
++
++#include <Eigen/Cholesky>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <map>
++#include <vector>
++
++namespace lightning {
++namespace {
++
++using Samples = std::vector<Vec3d>;
++using Grid = std::map<int, std::array<Samples, 2>>;
++
++// Require a well-populated surface just below each sensor. This also
++// rejects a second visible deck far below the trajectory being matched.
++struct FloorPeak {
++    std::array<int, 34> bins{};
++    int count = 0;
++
++    void Add(const Vec3d& q) {
++        if (q.head<2>().squaredNorm() > 3.5 * 3.5 || q.z() >= -0.1 || q.z() <= -1.8) return;
++        const int k = std::min(33, int((-q.z() - 0.1) * 20));
++        ++bins[k];
++        ++count;
++    }
++
++    bool Get(double& h) const {
++        int best = 0;
++        for (int k = 1; k < 33; ++k) {
++            const int mass = bins[k-1] + bins[k] + bins[k+1];
++            if (mass <= best) continue;
++            best = mass;
++            h = -0.1 - 0.05 * (k + 0.5);
++        }
++        return best >= 24 && 3 * best >= count;
++    }
++};
++
++double Median(std::vector<double>& values) {
++    const size_t n = values.size();
++    auto mid = values.begin() + n / 2;
++    std::nth_element(values.begin(), mid, values.end());
++    if (n % 2) return *mid;
++    return 0.5 * (*mid + *std::max_element(values.begin(), mid));
++}
++
++// Give each square metre one vote, even directly under the scanner.
++bool CellCenter(const Samples& pts, const Vec3d& sensor, double floor, Vec3d& center) {
++    if (pts.size() < 6) return false;
++    std::vector<double> values(pts.size());
++    for (int j = 2; j >= 0; --j) {
++        for (size_t k = 0; k < pts.size(); ++k) values[k] = pts[k][j];
++        if (j == 2) {
++            std::sort(values.begin(), values.end());
++            const size_t n = values.size();
++            if (values[3*n/4] - values[n/4] > 0.22) return false;
++            center.z() = 0.5 * (values[(n-1)/2] + values[n/2]);
++        } else {
++            center[j] = Median(values);
++        }
++    }
++    const Vec3d d = center - sensor;
++    return std::abs(d.z() - floor) <= std::min(1.0, 0.34 + 0.065 * d.head<2>().norm());
++}
++
++struct Vote {
++    Vec3d row;
++    double dz;
++    double target_dist2;
++};
++
++}  // namespace
++
++bool EstimateLayer(const PointCloudType& target, const PointCloudType& source,
++                   const SE3& seed, const Vec3d& up_ref, SE3& estimate, Mat6d& info) {
++    if (!seed.matrix().allFinite() || !up_ref.allFinite() || up_ref.norm() < 1e-6) return false;
++    const Vec3d up = up_ref.normalized();
++    const Vec3d axis = std::abs(up.x()) < 0.9 ? Vec3d::UnitX() : Vec3d::UnitY();
++    const Vec3d x = (axis - up * axis.dot(up)).normalized();
++    const Vec3d y = up.cross(x);
++    Mat3d basis;
++    basis.col(0) = x;
++    basis.col(1) = y;
++    basis.col(2) = up;
++
++    // Both grids use a level frame centered at the predicted source origin.
++    const Vec3d ref = -basis.transpose() * seed.translation();
++    if (std::abs(ref.z()) > 1.6 || ref.head<2>().norm() > 14.0) return false;
++    Grid grid;
++    double floor[2] = {};
++    for (int side = 0; side < 2; ++side) {
++        const auto& cloud = side ? source : target;
++        Mat3d rot = basis.transpose();
++        Vec3d origin = ref;
++        if (side) {
++            rot = basis.transpose() * seed.so3().matrix();
++            origin.setZero();
++        }
++        FloorPeak peak;
++        for (const auto& pt : cloud.points) {
++            const Vec3d q = rot * ToVec3d(pt);
++            if (!q.allFinite()) continue;
++            peak.Add(q);
++            const Vec3d p = q + origin;
++            if (p.head<2>().squaredNorm() > 18 * 18 || std::abs(p.z()) > 12) continue;
++            const int key = int(std::floor(p.x())) * 64 + int(std::floor(p.y()));
++            grid[key][side].push_back(p);
++        }
++        if (!peak.Get(floor[side])) return false;
++    }
++    if (std::abs(floor[0] - floor[1]) > 0.25) return false;
++
++    std::vector<Vote> votes;
++    std::vector<double> residuals;
++    for (const auto& cell : grid) {
++        Vec3d a, b;
++        if (!CellCenter(cell.second[0], ref, floor[0], a) ||
++            !CellCenter(cell.second[1], Vec3d::Zero(), floor[1], b)) continue;
++        votes.push_back({Vec3d(b.x(), b.y(), 1.0), a.z() - b.z(), (a - ref).head<2>().squaredNorm()});
++        residuals.push_back(a.z() - b.z());
++    }
++    if (votes.size() < 24) return false;
++
++    // Relative height differences retain the slope shared by the two passes.
++    // dz = a*x + b*y + c, where x and y are source lever arms.
++    Vec3d fit(0, 0, Median(residuals));
++    for (int it = 0; it < 6; ++it) {
++        Mat3d H = Mat3d::Zero();
++        Vec3d rhs = Vec3d::Zero();
++        for (const auto& v : votes) {
++            const double r = (fit.dot(v.row) - v.dz) / 0.09;
++            const double w = 1.0 / (1.0 + r*r);
++            H.noalias() += (w*w) * v.row * v.row.transpose();
++            rhs += (w*w*v.dz) * v.row;
++        }
++        Eigen::LDLT<Mat3d> solver(H);
++        if (solver.info() != Eigen::Success || !solver.isPositive()) return false;
++        fit = solver.solve(rhs);
++        if (!fit.allFinite()) return false;
++    }
++    // A ground-only match must never bridge a large vertical separation.
++    if (std::abs(fit.z()) > 1.25 || fit.head<2>().norm() > 0.070) return false;
++
++    Vec2d sum = Vec2d::Zero();
++    Mat2d second = Mat2d::Zero();
++    residuals.clear();
++    int count = 0, near_ref = 0, near_src = 0;
++    for (const auto& v : votes) {
++        const double err = std::abs(fit.dot(v.row) - v.dz);
++        residuals.push_back(err);
++        if (err > 0.10) continue;
++        const Vec2d xy = v.row.head<2>();
++        ++count;
++        if (v.target_dist2 <= 4.5 * 4.5) ++near_ref;
++        if (xy.squaredNorm() <= 4.5 * 4.5) ++near_src;
++        sum += xy;
++        second.noalias() += xy * xy.transpose();
++    }
++    if (count < 20 || 4 * count < 3 * int(votes.size()) || near_ref < 3 || near_src < 3) return false;
++    const double mad = Median(residuals);
++    if (mad > 0.05) return false;
++
++    // Reject narrow strips and distant extrapolations. Each tilt component
++    // needs at least one metre of standard deviation in the supporting cells.
++    const Vec2d mean = sum / count;
++    const Mat2d cov = second / count - mean * mean.transpose();
++    const double min_var = 0.5 * (cov.trace() - std::hypot(cov(0,0)-cov(1,1), 2*cov(0,1)));
++    if (min_var < 1.0) return false;
++
++    const Vec3d tilt = fit.y() * x - fit.x() * y;
++    const SE3 measured(SO3::exp(tilt) * seed.so3(), seed.translation() + up * fit.z());
++    // EdgeSE3 uses measured.inverse() * predicted. Express the measured
++    // normal in that residual frame. Its quaternion vector is half-angle.
++    const Vec3d n = measured.so3().inverse() * up;
++    const Mat3d P = n * n.transpose();
++    const Mat3d Q = Mat3d::Identity() - P;
++    const double sigma_z = 0.045 + mad;
++    const double sigma_half = 0.0045 + 0.5 * mad / std::sqrt(count * min_var);
++    info.setZero();
++    info.block<3,3>(0,0) = P / (sigma_z * sigma_z) + 1e-6 * Q;
++    info.block<3,3>(3,3) = Q / (sigma_half * sigma_half) + 1e-6 * P;
++    estimate = measured;
++    return true;
++}
++}  // namespace lightning
+diff --git a/src/core/loop_closing/layer_fit.h b/src/core/loop_closing/layer_fit.h
+new file mode 100644
+index 0000000..1e22ec5
+--- /dev/null
++++ b/src/core/loop_closing/layer_fit.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include "common/point_def.h"
++
++namespace lightning {
++// Partial relative-pose observation for overlapping ground. All coordinates
++// are local. up_ref is the current map's up direction in the target frame.
++bool EstimateLayer(const PointCloudType& target, const PointCloudType& source,
++                   const SE3& seed, const Vec3d& up_ref, SE3& estimate, Mat6d& info);
++}  // namespace lightning
+diff --git a/src/core/loop_closing/loop_closing.cc b/src/core/loop_closing/loop_closing.cc
+index 6714131..c208c05 100644
+--- a/src/core/loop_closing/loop_closing.cc
++++ b/src/core/loop_closing/loop_closing.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "core/loop_closing/loop_closing.h"
+ #include <chrono>
++#include <algorithm>
++#include <unordered_map>
+ #include "common/keyframe.h"
+ #include "common/loop_candidate.h"
+ #include "utils/pointcloud_utils.h"
+@@ -12,7 +14,13 @@
+ #include <pcl/registration/ndt.h>
+ 
+ #include "core/opti_algo/algo_select.h"
+-#include "core/robust_kernel/cauchy.h"
++#include "core/robust_kernel/huber.h"
++#include "core/types/edge_se3_prior.h"
++#include "core/loop_closing/plane_fit.h"
++#include "core/loop_closing/facade_tracks.h"
++#include "core/loop_closing/layer_fit.h"
++#include "core/loop_closing/plan_view.h"
++#include "core/loop_closing/far_motion.h"
+ #include "core/types/edge_se3.h"
+ #include "core/types/edge_se3_height_prior.h"
+ #include "core/types/vertex_se3.h"
+@@ -31,8 +39,15 @@ void LoopClosing::Init(const std::string yaml_path) {
+     miao::OptimizerConfig config(miao::AlgorithmType::LEVENBERG_MARQUARDT,
+                                  miao::LinearSolverType::LINEAR_SOLVER_SPARSE_EIGEN, false);
+     config.incremental_mode_ = true;
++    // Form the normal equations in stable edge-ID order. NDT uses the
++    // preceding graph result as its next seed, so even round-off differences
++    // from concurrent accumulation can change later loop decisions.
++    config.parallel_ = false;
+     optimizer_ = miao::SetupOptimizer<6, 3>(config);
+ 
++    facades_ = std::make_shared<FacadeTracks>();
++
++    // EdgeSE3 uses the vector part of the quaternion (half angle).
+     info_motion_.setIdentity();
+     info_motion_.block<3, 3>(0, 0) =
+         Mat3d::Identity() * 1.0 / (options_.motion_trans_noise_ * options_.motion_trans_noise_);
+@@ -81,6 +96,49 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
+         return;
+     }
+ 
++    // An online keyframe may have been queued before a graph update.
++    SE3 motion;
++    if (last_kf_) {
++        const auto raw = last_kf_->GetLIOPose().inverse() * kf->GetLIOPose();
++        motion = raw;
++        const Vec3d up = last_kf_->GetOptPose().so3().inverse()*Vec3d::UnitZ();
++        // A repeating structure can suggest a false jump even when it
++        // agrees in both directions. Use recent body velocities as a veto
++        // only. Never add them as observations or assume zero side slip.
++        Vec3d prediction = raw.translation();
++        const double dt = kf->GetState().timestamp_ - last_kf_->GetState().timestamp_;
++        const int n = static_cast<int>(all_keyframes_.size());
++        if (n >= 6 && dt > 0. && dt < 4.) {
++            std::vector<Vec3d> velocities;
++            for (int j = n-5; j < n; ++j) {
++                const auto a = all_keyframes_[j-1], b = all_keyframes_[j];
++                const double elapsed = b->GetState().timestamp_ - a->GetState().timestamp_;
++                if (elapsed > 0. && elapsed < 4.)
++                    velocities.emplace_back((a->GetLIOPose().inverse()*b->GetLIOPose()).translation()/elapsed);
++            }
++            if (velocities.size() == 5) {
++                for (int k = 0; k < 3; ++k) {
++                    std::sort(velocities.begin(), velocities.end(),
++                              [k](const Vec3d& a, const Vec3d& b) { return a[k] < b[k]; });
++                    prediction[k] = velocities[2][k]*dt;
++                }
++            }
++        }
++        const double deviation = (raw.translation()-prediction).norm();
++        if (deviation > 0.45 && last_kf_->GetCloud() && kf->GetCloud() &&
++            RefineFarMotion(*last_kf_->GetCloud(), *kf->GetCloud(), up, motion)) {
++            if ((motion.translation()-prediction).norm() > deviation+0.30) {
++                LOG(INFO) << "Background veto " << kf->GetID();
++                motion = raw;
++            } else {
++                LOG(INFO) << "Background motion " << kf->GetID() << " correction "
++                          << (motion.translation()-raw.translation()).transpose()
++                          << " angle " << (motion.so3()*raw.so3().inverse()).log().norm();
++            }
++        }
++
++        kf->SetOptPose(last_kf_->GetOptPose() * motion);
++    }
+     cur_kf_ = kf;
+     all_keyframes_.emplace_back(kf);
+ 
+@@ -95,7 +153,7 @@ void LoopClosing::HandleKF(Keyframe::Ptr kf) {
+     ComputeLoopCandidates();
+ 
+     // 位姿图优化
+-    PoseOptimization();
++    PoseOptimization(motion);
+ 
+     last_kf_ = kf;
+ }
+@@ -104,7 +162,6 @@ void LoopClosing::DetectLoopCandidates() {
+     candidates_.clear();
+ 
+     auto& kfs_mapping = all_keyframes_;
+-    Keyframe::Ptr check_first = nullptr;
+ 
+     if (last_loop_kf_ && (cur_kf_->GetID() - last_loop_kf_->GetID()) <= options_.loop_kf_gap_) {
+         LOG(INFO) << "skip because last loop kf: " << last_loop_kf_->GetID();
+@@ -114,37 +171,27 @@ void LoopClosing::DetectLoopCandidates() {
+         return;
+     }
+ 
+-    for (auto kf : kfs_mapping) {
+-        if (check_first != nullptr && abs(int(kf->GetID() - check_first->GetID())) <= options_.min_id_interval_) {
+-            // 同条轨迹内，跳过一定的ID区间
+-            continue;
+-        }
+-
+-        if (abs(int(kf->GetID() - cur_kf_->GetID())) < options_.closest_id_th_) {
+-            /// 在同一条轨迹中，如果间隔太近，就不考虑回环
+-            break;
+-        }
+-
+-        Vec3d dt = kf->GetOptPose().translation() - cur_kf_->GetOptPose().translation();
+-        double t2d = dt.head<2>().norm();  // x-y distance
+-        double range_th = options_.max_range_;
+-
+-        if (t2d < range_th) {
+-            LoopCandidate c(kf->GetID(), cur_kf_->GetID());
+-            c.Tij_ = kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+-
+-            candidates_.emplace_back(c);
+-            check_first = kf;
++    // Select the best overlap in the latest optimized frame, not the
++    // first keyframe that happens to enter a large search radius.
++    const int now = static_cast<int>(cur_kf_->GetID());
++    const int ignore = std::max({options_.closest_id_th_, options_.min_id_interval_, 16});
++    double best = std::min(options_.max_range_, 18.0);
++    int nearest = -1;
++    const SE3 current = cur_kf_->GetOptPose();
++    for (int i = 0; i + ignore <= now; ++i) {
++        const Vec3d diff = kfs_mapping[i]->GetOptPose().translation() - current.translation();
++        const double distance = diff.norm();
++        if (distance < best) {
++            best = distance;
++            nearest = i;
+         }
+     }
+-
+-    if (!candidates_.empty()) {
++    if (nearest >= 0) {
++        candidates_.emplace_back(nearest, now);
++        auto& c = candidates_.back();
++        c.Tij_ = kfs_mapping[nearest]->GetOptPose().inverse() * current;
+         last_attempt_kf_ = cur_kf_;
+     }
+-
+-    if (options_.verbose_ && !candidates_.empty()) {
+-        LOG(INFO) << "lc candi: " << candidates_.size();
+-    }
+ }
+ 
+ void LoopClosing::ComputeLoopCandidates() {
+@@ -170,115 +217,228 @@ void LoopClosing::ComputeLoopCandidates() {
+     candidates_.swap(succ_candidates);
+ }
+ 
+-void LoopClosing::ComputeForCandidate(lightning::LoopCandidate& c) {
+-    LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
+-    const int submap_idx_range = 40;
+-    auto kf1 = all_keyframes_.at(c.idx1_), kf2 = all_keyframes_.at(c.idx2_);
+-
+-    auto build_submap = [this](int given_id, bool build_in_world) -> CloudPtr {
+-        CloudPtr submap(new PointCloudType);
+-        for (int idx = -submap_idx_range; idx < submap_idx_range; idx += 4) {
+-            int id = idx + given_id;
+-            if (id < 0 || id >= all_keyframes_.size()) {
+-                continue;
+-            }
+-
+-            auto kf = all_keyframes_[id];
+-            CloudPtr cloud = kf->GetCloud();
+-
+-            // RemoveGround(cloud, 0.1);
+-
+-            if (cloud->empty()) {
+-                continue;
+-            }
+-
+-            // 转到世界系下
+-            SE3 Twb = kf->GetLIOPose();
++// A local elevation consensus only initializes registration. The graph
++// never observes a height prior. Use the two disjoint groups of scans and
++// reject cells spread over several surfaces, including façades.
++static double InitialLayerShift(const PointCloudType& target, const PointCloudType& moving,
++                                const SE3& seed, const Mat3d& basis=Mat3d::Identity()) {
++    using Samples = std::vector<float>;
++    using Cell = std::pair<Samples,Samples>;
++    std::unordered_map<int, Cell> cells;
++    cells.reserve(2048);
++    const Mat3d rot = seed.so3().matrix();
++    for (int side = 0; side < 2; ++side) {
++        const auto& input = side ? moving : target;
++        for (const auto& point : input) {
++            Vec3d p = ToVec3d(point);
++            if (side) p = rot * p + seed.translation();
++            p=basis*p;
++            if (!p.allFinite() || p.squaredNorm() > 64*64) continue;
++            const int key = int(std::floor(p.x())) * 256 + int(std::floor(p.y()));
++            auto& cell = cells[key];
++            (side ? cell.second : cell.first).push_back(p.z());
++        }
++    }
++    Samples votes;
++    auto summary = [](Samples& z, float& value) {
++        if (z.size() < 6) return false;
++        std::sort(z.begin(), z.end());
++        if (z[3*z.size()/4] - z[z.size()/4] > 0.22f) return false;
++        value = (z[z.size()/2] + z[(z.size()-1)/2])*0.5f;
++        return true;
++    };
++    for (auto& entry : cells) {
++        float a,b;
++        if (summary(entry.second.first, a) && summary(entry.second.second,b)) votes.push_back(a-b);
++    }
++    if (votes.size()<12) return 0.0;
++    std::sort(votes.begin(),votes.end());
++    const float dz = 0.5f*(votes[votes.size()/2] + votes[(votes.size()-1)/2]);
++    if (std::abs(dz)>11.5 || std::abs(dz)<0.18) return 0.0;
++    size_t support = 0;
++    for (auto& v : votes) {
++        v = std::abs(v-dz);
++        if (v<0.35) ++support;
++    }
++    std::sort(votes.begin(),votes.end());
++    if (votes[votes.size()/2]>0.25 || support*5 < votes.size()*3) return 0.0;
++    LOG(INFO) << "Elevation seed " << dz << " support=" << support << "/" << votes.size();
++    return dz;
++}
+ 
+-            if (!build_in_world) {
+-                Twb = all_keyframes_.at(given_id)->GetLIOPose().inverse() * Twb;
++void LoopClosing::ComputeForCandidate(LoopCandidate& c) {
++    LOG(INFO) << "aligning " << c.idx1_ << " with " << c.idx2_;
++    c.ndt_score_ = 0;
++    const int reference = static_cast<int>(c.idx1_);
++    const int current = static_cast<int>(c.idx2_);
++    auto submap = [this](int anchor, int begin, int end, int stride) {
++        CloudPtr result(new PointCloudType);
++        const SE3 inv = all_keyframes_.at(anchor)->GetLIOPose().inverse();
++        for (int i = anchor + begin; i <= anchor + end; i += stride) {
++            if (i < 0) continue;
++            const auto& kf = all_keyframes_.at(i);
++            const auto cloud = kf->GetCloud();
++            if (!cloud || cloud->empty()) continue;
++            const SE3 pose = inv * kf->GetLIOPose();
++            const Mat3f R = pose.so3().matrix().cast<float>();
++            const Vec3f t = pose.translation().cast<float>();
++            for (const auto& q : cloud->points) {
++                if (!(q.getVector3fMap().squaredNorm() < 55.f * 55.f)) continue;
++                PointType point = q;
++                point.getVector3fMap() = R * q.getVector3fMap() + t;
++                result->push_back(point);
+             }
+-
+-            CloudPtr cloud_trans(new PointCloudType);
+-            pcl::transformPointCloud(*cloud, *cloud_trans, Twb.matrix());
+-
+-            *submap += *cloud_trans;
+         }
+-        return submap;
++        return result;
+     };
+-
+-    auto submap_kf1 = build_submap(kf1->GetID(), true);
+-
+-    CloudPtr submap_kf2 = kf2->GetCloud();
+-
+-    if (submap_kf1->empty() || submap_kf2->empty()) {
+-        c.ndt_score_ = 0;
+-        return;
++    // No point appears on both sides. This prevents a spurious perfect
++    // registration when a wide historical window includes the current scan.
++    if (current - reference < 16) return;
++    const auto target = submap(reference, -8, 8, 1);
++    const auto source = submap(current, -2, 0, 1);
++    if (target->size() < 100 || source->size() < 100) return;
++    Mat4f guess = c.Tij_.matrix().cast<float>();
++    const SE3 seed = c.Tij_;
++    SE3 surface, projected=seed;
++    const Vec3d up = all_keyframes_[reference]->GetOptPose().so3().inverse()*Vec3d::UnitZ();
++    double confidence=0.;
++    const bool geometry=PlanViewSeed(*target,*submap(current,-6,0,1),seed,up,projected,confidence);
++    if (geometry) LOG(INFO)<<"Structure seed score="<<confidence<<" offset="<<(projected.translation()-seed.translation()).transpose()
++                           <<" angle="<<(seed.so3().inverse()*projected.so3()).log().norm();
++    const double dz = InitialLayerShift(*target, *source, projected);
++    const bool layer = EstimateLayer(*target, *source, projected, up, surface, c.surface_info_);
++    SE3 start=layer?surface:projected;
++    // A large shift along a tilted reference sensor's z-axis can
++    // undo the entire horizontal alignment. Re-bin along map up if
++    // this would move the hypothesis by over one plan-view pixel.
++    const bool coupled = !layer && geometry && up.head<2>().norm()*std::abs(dz)>0.35;
++    if (coupled) {
++        const Vec3d x=(Vec3d::UnitX()-up*up.x()).normalized();
++        Mat3d axes;
++        axes.col(0)=x;
++        axes.col(1)=up.cross(x);
++        axes.col(2)=up;
++        const double height=InitialLayerShift(*target,*source,projected,axes.transpose());
++        if (height==0) return;
++        start.translation()+=up*height;
++        LOG(INFO)<<"Level seed "<<height<<" up="<<up.transpose();
++    } else if (!layer) {
++        start.translation().z()+=dz;
+     }
+-
+-    Mat4f Tw2 = kf2->GetLIOPose().matrix().cast<float>();
+-
+-    /// 不同分辨率下的匹配
+-    CloudPtr output(new PointCloudType);
+-    std::vector<double> res{10.0, 5.0, 2.0, 1.0};
+-
+-    CloudPtr rough_map1, rough_map2;
+-
+-    for (auto& r : res) {
++    guess=start.matrix().cast<float>();
++    PointCloudType aligned;
++    double score = 0;
++    for (double res : {10.0, 5.0, 2.0, 1.0}) {
++        if ((geometry && res>(coupled?2.0:1.0)) || (layer && res > 2.0) || (dz != 0 && res > 5.0)) continue;
++        const auto fixed = VoxelGrid(target, 0.1 * res);
++        const auto moving = VoxelGrid(all_keyframes_.at(current)->GetCloud(), res <= 1.0 ? 0.065 : 0.12 * res);
++        if (fixed->size() < 60 || moving->size() < 40) return;
+         pcl::NormalDistributionsTransform<PointType, PointType> ndt;
+-        ndt.setTransformationEpsilon(0.05);
+-        ndt.setStepSize(0.7);
+-        ndt.setMaximumIterations(40);
+-
+-        ndt.setResolution(r);
+-        rough_map1 = VoxelGrid(submap_kf1, r * 0.1);
+-        rough_map2 = VoxelGrid(submap_kf2, r * 0.1);
+-        ndt.setInputTarget(rough_map1);
+-        ndt.setInputSource(rough_map2);
+-
+-        ndt.align(*output, Tw2);
+-        Tw2 = ndt.getFinalTransformation();
+-
+-        c.ndt_score_ = ndt.getTransformationProbability();
++        ndt.setResolution(res);
++        ndt.setMaximumIterations(28);
++        ndt.setStepSize(geometry?(coupled?0.25:0.12):0.65);
++        ndt.setTransformationEpsilon(0.035);
++        ndt.setInputTarget(fixed);
++        ndt.setInputSource(moving);
++        ndt.align(aligned, guess);
++        if (!ndt.hasConverged() || !ndt.getFinalTransformation().allFinite()) return;
++        guess = ndt.getFinalTransformation();
++        score = ndt.getTransformationProbability();
++        if (!std::isfinite(score)) return;
++        LOG(INFO) << "NDT resolution=" << res << " score=" << score << " shift=" << (guess.block<3,1>(0,3).cast<double>() - seed.translation()).transpose();
+     }
+-
+-    Mat4d T = Tw2.cast<double>();
+-    Quatd q(T.block<3, 3>(0, 0));
+-    q.normalize();
+-    Vec3d t = T.block<3, 1>(0, 3);
+-
+-    c.Tij_ = kf1->GetLIOPose().inverse() * SE3(q, t);
+-
+-    // pcl::io::savePCDFileBinaryCompressed(
+-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_out.pcd", *output);
+-    // pcl::io::savePCDFileBinaryCompressed(
+-    //     "./data/lc_" + std::to_string(c.idx1_) + "_" + std::to_string(c.idx2_) + "_tgt.pcd", *rough_map1);
++    if (!(score > options_.ndt_score_th_)) {
++        LOG(INFO) << "NDT below threshold: " << score;
++        return;
++    }
++    // Where ground is unambiguous but other structure is not, retain only
++    // the three observed components. Never count it as a full closure.
++    if (layer) {
++        c.Tij_ = surface;
++        c.surface_only_ = true;
++        c.ndt_score_ = score;
++    }
++    Quatd rot(guess.topLeftCorner<3, 3>().cast<double>());
++    rot.normalize();
++    SE3 pose(rot, guess.topRightCorner<3, 1>().cast<double>());
++    const auto sampled = VoxelGrid(source, 0.32);
++    int inliers = 0;
++    double rms = 0;
++    if (!RefineLocalPlanes(*target, *sampled, pose, inliers, rms)) {
++        LOG(INFO) << "Weak plane support: score=" << score << " inliers=" << inliers << " rms=" << rms;
++        return;
++    }
++    const SE3 correction = seed.inverse() * pose;
++    const double angle = correction.so3().log().norm();
++    const double shift = correction.translation().norm();
++    const auto raw = all_keyframes_[reference]->GetLIOPose().inverse()*all_keyframes_[current]->GetLIOPose();
++    const Vec3d raw_up = all_keyframes_[reference]->GetLIOPose().so3().inverse()*Vec3d::UnitZ();
++    const double tilt_error = (pose.so3().inverse()*raw_up - raw.so3().inverse()*raw_up).norm();
++    const double lateral=(pose.translation()-start.translation()).cross(up).norm();
++    const double turn=(pose.so3().inverse()*start.so3()).log().norm();
++    if (angle > 0.20 || tilt_error > 0.08 || shift > 12.0 ||
++        (geometry && (lateral>1.10 || turn>0.075)) ||
++        (!geometry && (lateral>3.0 || turn>0.09))) {
++        LOG(INFO) << "Large correction rejected: " << angle << " shift=" << shift;
++        return;
++    }
++    LOG(INFO) << "Loop support: " << inliers << " rms=" << rms << " shift=" << shift << " angle=" << angle;
++    if (layer && (turn > 0.07 ||
++                  (pose.translation()-surface.translation()).norm()>0.85)) return;
++    c.surface_only_ = false;
++    c.Tij_ = pose;
++    c.ndt_score_ = score;
+ }
+ 
+-void LoopClosing::PoseOptimization() {
++void LoopClosing::PoseOptimization(const SE3& motion) {
+     auto v = std::make_shared<miao::VertexSE3>();
+     v->SetId(cur_kf_->GetID());
+     v->SetEstimate(cur_kf_->GetOptPose());
+ 
+     optimizer_->AddVertex(v);
+     kf_vert_.emplace_back(v);
++    if (kf_vert_.size() == 1) {
++        // Remove only the global gauge. No height prior on later poses.
++        auto anchor = std::make_shared<miao::EdgeSE3Prior>();
++        anchor->SetVertex(0, v);
++        anchor->SetMeasurement(v->Estimate());
++        anchor->SetInformation(Mat6d::Identity() * 1e6);
++        optimizer_->AddEdge(anchor);
++    }
+ 
+-    /// 上一个关键帧的运动约束
+-    /// TODO 3D激光最好是跟前面多个帧都有关联
+-
+-    for (int i = 1; i < 3; i++) {
+-        int id = cur_kf_->GetID() - i;
+-        if (id >= 0) {
+-            auto last_kf = all_keyframes_[id];
+-            auto e = std::make_shared<miao::EdgeSE3>();
+-            e->SetVertex(0, optimizer_->GetVertex(last_kf->GetID()));
+-            e->SetVertex(1, v);
+-
+-            SE3 motion = last_kf->GetLIOPose().inverse() * cur_kf_->GetLIOPose();
+-            e->SetMeasurement(motion);
+-            e->SetInformation(info_motion_);
+-            optimizer_->AddEdge(e);
++    // Smooth the estimated specific force at rest in the odometry frame.
++    // The only absolute cues are the two inertial tilt components.
++    // Nothing observes the elevation, yaw or the distance along the route.
++    if (kf_vert_.size()>1) {
++        Vec3d vertical=Vec3d::Zero();
++        for (int i=int(all_keyframes_.size())-1; i>=0 && i>=int(all_keyframes_.size())-5; --i) {
++            const auto state=all_keyframes_[i]->GetState();
++            const Vec3d up=state.rot_*state.ba_-state.grav_.vec_;
++            if (up.allFinite() && std::abs(up.norm()-9.81)<1.0) vertical+=up.normalized();
+         }
++        const auto raw=cur_kf_->GetLIOPose();
++        if (vertical.norm()>0.8 && vertical.normalized().z()>0.97) {
++            const Vec3d up=vertical.normalized();
++            const Vec3d axis=up.cross(Vec3d::UnitZ());
++            const SO3 align(Quatd(1.+up.z(),axis.x(),axis.y(),axis.z()).normalized());
++            const Vec3d n=raw.so3().inverse()*up;
++            auto tilt=std::make_shared<miao::EdgeSE3Prior>();
++            tilt->SetVertex(0,v);
++            tilt->SetMeasurement(SE3(align*raw.so3(),raw.translation()));
++            Mat6d W=Mat6d::Zero();
++            W.bottomRightCorner<3,3>()=(Mat3d::Identity()-n*n.transpose())/std::pow(1.5*M_PI/180.,2);
++            tilt->SetInformation(W);
++            optimizer_->AddEdge(tilt);
++            if (cur_kf_->GetID()%20==0) LOG(INFO)<<"Tilt sample "<<cur_kf_->GetID()<<" up="<<up.transpose();
++        }
++        // Consecutive LIO increments already encode the two-step motion.
++        // Avoid counting the same observation a second time.
++        auto e=std::make_shared<miao::EdgeSE3>();
++        e->SetVertex(0,kf_vert_[kf_vert_.size()-2]);
++        e->SetVertex(1,v);
++        e->SetMeasurement(motion);
++        e->SetInformation(info_motion_);
++        optimizer_->AddEdge(e);
+     }
+ 
+     if (options_.with_height_) {
+@@ -296,22 +456,28 @@ void LoopClosing::PoseOptimization() {
+         e->SetVertex(0, optimizer_->GetVertex(c.idx1_));
+         e->SetVertex(1, optimizer_->GetVertex(c.idx2_));
+         e->SetMeasurement(c.Tij_);
+-        e->SetInformation(info_loops_);
++        e->SetInformation(c.surface_only_ ? c.surface_info_ : info_loops_);
+ 
+-        auto rk = std::make_shared<miao::RobustKernelCauchy>();
++        auto rk = std::make_shared<miao::RobustKernelHuber>();
+         rk->SetDelta(options_.rk_loop_th_);
+         e->SetRobustKernel(rk);
+ 
+         optimizer_->AddEdge(e);
+-        edge_loops_.emplace_back(e);
++        if (c.surface_only_) {
++            surface_edges_.emplace_back(e);
++            LOG(INFO)<<"Surface edge "<<c.idx1_<<" to "<<c.idx2_;
++        } else {
++            edge_loops_.emplace_back(e);
++        }
+     }
+ 
+-    if (optimizer_->GetEdges().empty()) {
++    facades_->Add(cur_kf_, *optimizer_);
++    if (kf_vert_.size() < 2 || optimizer_->GetEdges().empty()) {
+         return;
+     }
+ 
+     // Odometry-only vertices already start at the relative-pose solution.
+-    if (!options_.optimize_on_every_keyframe_ && candidates_.empty()) {
++    if (candidates_.empty() && (!options_.with_height_ || !options_.optimize_on_every_keyframe_)) {
+         return;
+     }
+ 
+@@ -334,7 +500,7 @@ void LoopClosing::PoseOptimization() {
+             continue;
+         }
+ 
+-        if (!std::isfinite(e->Chi2()) || e->Chi2() > e->GetRobustKernel()->Delta()) {
++        if (!std::isfinite(e->Chi2()) || e->Chi2() > std::pow(e->GetRobustKernel()->Delta(), 2)) {
+             e->SetLevel(1);
+             rejected = true;
+             cnt_outliers++;
+@@ -343,6 +509,15 @@ void LoopClosing::PoseOptimization() {
+         }
+     }
+ 
++    for (auto& e : surface_edges_) {
++        if (e->Level() != 0) continue;
++        if (!std::isfinite(e->Chi2()) || e->Chi2() > std::pow(options_.rk_loop_th_,2)) {
++            LOG(INFO)<<"Rejected surface "<<e->GetVertex(1)->GetId()<<" chi2="<<e->Chi2();
++            e->SetLevel(1);
++            rejected = true;
++        }
++    }
++
+     // Publish/export a solution that no longer contains the rejected constraints.
+     if (rejected) {
+         // Avoid retaining the free graph's gauge shift from a rejected solve.
+@@ -350,6 +525,45 @@ void LoopClosing::PoseOptimization() {
+         optimizer_->InitializeOptimization();
+         optimizer_->Optimize(20);
+     }
++    // A verified 3-D match also measures the relative vertical. If the
++    // two IMU estimates disagree beyond their joint standard deviation,
++    // reduce their influence over the five-sample smoothing support.
++    // Re-evaluate after future frames arrive. Never touch the gauge or
++    // use rejected/ground-only registrations to discount an IMU prior.
++    auto prior = [&](int id) -> miao::EdgeSE3Prior* {
++        if (id <= 0 || id >= int(kf_vert_.size())) return nullptr;
++        for (auto *edge : kf_vert_[id]->GetEdges()) {
++            if (auto* p = dynamic_cast<miao::EdgeSE3Prior*>(edge)) return p;
++        }
++        return nullptr;
++    };
++    bool changed = false;
++    const double sigma = 1.5 * M_PI / 180.;
++    const double relaxed = 3.5 * M_PI / 180.;
++    for (const auto& e : edge_loops_) {
++        if (e->Level() != 0) continue;
++        const int i = e->GetVertex(0)->GetId();
++        const int j = e->GetVertex(1)->GetId();
++        auto* a = prior(i);
++        auto* b = prior(j);
++        if (!a || !b) continue;
++        const Vec3d u = a->GetMeasurement().so3().inverse() * Vec3d::UnitZ();
++        const Vec3d v = b->GetMeasurement().so3().inverse() * Vec3d::UnitZ();
++        if (u.dot(e->GetMeasurement().so3() * v) >= std::cos(std::sqrt(2.) * sigma)) continue;
++        for (int anchor : {i, j}) {
++            for (int k = anchor - 2; k <= anchor + 2; ++k) {
++                auto* p = prior(k);
++                if (!p || p->Information().trace() <= 2.001/(relaxed*relaxed)) continue;
++                p->Information() *= (sigma * sigma) / (relaxed * relaxed);
++                changed = true;
++                LOG(INFO) << "Tilt disagreement " << i << " " << j << " adjust " << k;
++            }
++        }
++    }
++    if (changed) {
++        optimizer_->InitializeOptimization();
++        optimizer_->Optimize(20);
++    }
+     for (const auto& e : edge_loops_) {
+         if (e->Level() == 0 && e->GetVertex(1)->GetId() == cur_kf_->GetID()) {
+             last_loop_kf_ = cur_kf_;
+diff --git a/src/core/loop_closing/loop_closing.h b/src/core/loop_closing/loop_closing.h
+index 4e77ffb..2d7d056 100644
+--- a/src/core/loop_closing/loop_closing.h
++++ b/src/core/loop_closing/loop_closing.h
+@@ -17,6 +17,7 @@ namespace lightning {
+ /**
+  * 基于grid ndt的回环检测
+  */
++class FacadeTracks;
+ class LoopClosing {
+    public:
+     struct Options {
+@@ -33,13 +34,13 @@ class LoopClosing {
+         double ndt_score_th_ = 0.6;  // ndt位姿分值
+ 
+         /// 图优化权重
+-        double motion_trans_noise_ = 0.1;               // 位移权重
+-        double motion_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
++        double motion_trans_noise_ = 0.06;               // 位移权重
++        double motion_rot_noise_ = 0.18 * M_PI / 180.0;  // 旋转权重
+ 
+-        double loop_trans_noise_ = 0.2;               // 位移权重
+-        double loop_rot_noise_ = 3.0 * M_PI / 180.0;  // 旋转权重
++        double loop_trans_noise_ = 0.055;               // 位移权重
++        double loop_rot_noise_ = 0.20 * M_PI / 180.0;  // 旋转权重
+ 
+-        double rk_loop_th_ = 5.2 / 5;  // 回环的RK阈值
++        double rk_loop_th_ = 3.55;  // 回环的RK阈值
+ 
+         bool with_height_ = true;
+         bool optimize_on_every_keyframe_ = true;
+@@ -71,9 +72,11 @@ class LoopClosing {
+     void ComputeForCandidate(LoopCandidate& c);
+ 
+     /// 优化位姿
+-    void PoseOptimization();
++    void PoseOptimization(const SE3& motion);
+ 
+     Options options_;
++    std::shared_ptr<FacadeTracks> facades_;
++    std::vector<std::shared_ptr<miao::EdgeSE3>> surface_edges_;
+ 
+     Keyframe::Ptr last_kf_ = nullptr;
+     Keyframe::Ptr last_loop_kf_ = nullptr;
+diff --git a/src/core/loop_closing/plan_view.cc b/src/core/loop_closing/plan_view.cc
+new file mode 100644
+index 0000000..64e1d81
+--- /dev/null
++++ b/src/core/loop_closing/plan_view.cc
+@@ -0,0 +1,87 @@
++#include "core/loop_closing/plan_view.h"
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace lightning {
++namespace {
++constexpr int side=256, center=side/2, area=side*side;
++constexpr double unit=0.35;
++constexpr double deg=M_PI/180.;
++struct Hit { float x,y; int layer; };
++struct Score { double value=-1., angle=0., x=0., y=0.; };
++
++// Presence only. Repeated hits on a single post or dense near returns
++// must not overwhelm the signature of sparse distant structures.
++std::vector<Hit> Project(const PointCloudType& pts, const Mat3d& R, const Vec3d& origin) {
++    std::vector<Hit> hits;
++    std::vector<unsigned char> seen(3*area,0);
++    for (const auto& pt : pts) {
++        const Vec3d v=R*ToVec3d(pt);
++        if (!(v.z()>0.15 && v.z()<7.0)) continue;
++        const double x=(v.x()+origin.x())/unit, y=(v.y()+origin.y())/unit;
++        if (!(x*x+y*y<93*93)) continue;
++        const int layer=v.z()<1.3?0:(v.z()<3.3?1:2);
++        const int ix=std::lround(x), iy=std::lround(y);
++        auto& slot=seen[layer*area+(iy+center)*side+ix+center];
++        if (slot) continue;
++        slot=1;
++        hits.push_back({float(ix),float(iy),layer});
++    }
++    return hits;
++}
++}  // namespace
++
++bool PlanViewSeed(const PointCloudType& target, const PointCloudType& source, const SE3& seed,
++                  const Vec3d& up, SE3& estimate, double& confidence) {
++    const Vec3d x=(Vec3d::UnitX()-up*up.x()).normalized(), y=up.cross(x);
++    Mat3d R;
++    R.col(0)=x;
++    R.col(1)=y;
++    R.col(2)=up;
++    const auto a=Project(target,R.transpose(),-R.transpose()*seed.translation());
++    const auto b=Project(source,R.transpose()*seed.so3().matrix(),Vec3d::Zero());
++    if (a.size()<70 || b.size()<40) return false;
++    std::vector<unsigned char> image(3*area,0);
++    for (const auto& h : a) {
++        int id=h.layer*area+(int(h.y)+center)*side+int(h.x)+center;
++        for (int j=-3;j<=3;++j) for (int i=-3;i<=3;++i) {
++            auto& v=image[id+j*side+i];
++            const int d=i*i+j*j;
++            const int score=d==0?100:(d<=1?72:(d<=2?51:(d<=5?26:(d<=9?9:0))));
++            v=std::max<int>(v,score);
++        }
++    }
++    // Fixed bound for dense scenes. Coarse yaw and translation search, then
++    // refine the winning neighbourhood. Prefer the inertial seed on a tie.
++    Score best;
++    const size_t stride=std::max<size_t>(1,(b.size()+639)/640);
++    std::vector<int> ids;
++    for (int stage=0;stage<2;++stage) {
++        const Score start=best;
++        const int n=stage?3:6, k=stage?3:12, step=stage?1:2;
++        for (int q=-n;q<=n;++q) {
++            const double angle=start.angle+q*(stage?.5:2.)*deg;
++            const float sn=std::sin(angle), cs=std::cos(angle);
++            ids.clear();
++            for (size_t j=0;j<b.size();j+=stride) {
++                const auto& h=b[j];
++                const int ix=std::lround(cs*h.x-sn*h.y), iy=std::lround(sn*h.x+cs*h.y);
++                ids.push_back(h.layer*area+(iy+center)*side+ix+center);
++            }
++            for (int j=-k;j<=k;++j) for (int i=-k;i<=k;++i) {
++                const int dx=start.x+step*i, dy=start.y+step*j;
++                const int off=dy*side+dx;
++                int raw=0;
++                for (int id : ids) raw+=image[id+off];
++                const double value=0.01*raw/ids.size()-0.006*std::abs(angle/deg)-0.004*std::hypot(dx,dy);
++                if (value>best.value) best=Score{value,angle,double(dx),double(dy)};
++            }
++        }
++    }
++    if (best.value<0.22) return false;
++    confidence=best.value;
++    estimate=SE3(SO3::exp(up*best.angle)*seed.so3(),seed.translation()+unit*(best.x*x+best.y*y));
++    return true;
++}
++}  // namespace lightning
+diff --git a/src/core/loop_closing/plan_view.h b/src/core/loop_closing/plan_view.h
+new file mode 100644
+index 0000000..4183a4e
+--- /dev/null
++++ b/src/core/loop_closing/plan_view.h
+@@ -0,0 +1,6 @@
++#pragma once
++#include "common/point_def.h"
++namespace lightning {
++bool PlanViewSeed(const PointCloudType& target, const PointCloudType& source, const SE3& seed,
++                  const Vec3d& up, SE3& estimate, double& confidence);
++}  // namespace lightning
+diff --git a/src/core/loop_closing/plane_fit.cc b/src/core/loop_closing/plane_fit.cc
+new file mode 100644
+index 0000000..f0d2ef3
+--- /dev/null
++++ b/src/core/loop_closing/plane_fit.cc
+@@ -0,0 +1,139 @@
++// Local point-to-plane refinement for two disjoint keyframe groups.
++// All coordinates are in the reference keyframe; no global up direction
++// or planar motion constraint is used here.
++#include "core/loop_closing/plane_fit.h"
++
++#include <Eigen/Cholesky>
++#include <Eigen/Eigenvalues>
++#include <cmath>
++#include <unordered_map>
++
++namespace lightning {
++namespace {
++
++struct Cell {
++    int x, y, z;
++    bool operator==(const Cell& b) const { return x == b.x && y == b.y && z == b.z; }
++};
++struct Hash {
++    size_t operator()(Cell c) const {
++        return unsigned(c.x) * 73856093u ^ unsigned(c.y) * 19349663u ^ unsigned(c.z) * 83492791u;
++    }
++};
++
++struct Plane {
++    int count = 0;
++    Vec3d center = Vec3d::Zero();
++    Vec3d normal = Vec3d::Zero();
++    Mat3d second = Mat3d::Zero();
++    bool valid = false;
++    void Add(const Vec3d& pt) {
++        ++count;
++        center += pt;
++        second.noalias() += pt * pt.transpose();
++    }
++    void Finish() {
++        if (count < 6) return;
++        center /= count;
++        const Mat3d cov = second / count - center * center.transpose();
++        Eigen::SelfAdjointEigenSolver<Mat3d> eig(cov);
++        if (eig.info() != Eigen::Success) return;
++        const auto& v = eig.eigenvalues();
++        // Discard line-like cells and mixed surfaces.
++        if (v[1] < 0.002 || v[0] > 0.15 * v[1] || v[0] > 0.0064) return;
++        normal = eig.eigenvectors().col(0);
++        valid = true;
++    }
++};
++
++constexpr double cell_width = 0.9;
++Cell Index(const Vec3d& p, double shift = 0) {
++    return {int(std::floor(p.x() / cell_width - shift)), int(std::floor(p.y() / cell_width - shift)),
++            int(std::floor(p.z() / cell_width - shift))};
++}
++
++}  // namespace
++
++bool RefineLocalPlanes(const PointCloudType& target, const PointCloudType& source, SE3& relative,
++                       int& inliers, double& rms) {
++    std::unordered_map<Cell, Plane, Hash> cells;
++    cells.reserve(target.size() / 4);
++    for (const auto& pt : target.points) {
++        const Vec3d p = ToVec3d(pt);
++        if (p.squaredNorm() < 65 * 65) cells[Index(p)].Add(p);
++    }
++    for (auto& p : cells) p.second.Finish();
++
++    const SE3 initial = relative;
++    SE3 t = initial;
++    if (!t.matrix().allFinite() || t.translation().norm() > 50) return false;
++    for (int it = 0; it < 7; ++it) {
++        const Mat3d R = t.so3().matrix();
++        Mat6d H = Mat6d::Zero();
++        Eigen::Matrix<double, 6, 1> rhs = Eigen::Matrix<double, 6, 1>::Zero();
++        double sqsum = 0;
++        inliers = 0;
++        size_t eligible = 0;
++        const double cutoff = it < 2 ? 0.30 : 0.16;
++        for (const auto& pt : source.points) {
++            const Vec3d q = ToVec3d(pt);
++            if (!(q.squaredNorm() < 45 * 45)) continue;
++            ++eligible;
++            const Vec3d arm = R * q;
++            const Vec3d p = arm + t.translation();
++            const Cell origin = Index(p, 0.5);
++            const Plane* best = nullptr;
++            double best_d2 = cell_width * cell_width;
++            for (int j = 0; j < 8; ++j) {
++                const Cell id{origin.x + (j & 1), origin.y + ((j >> 1) & 1), origin.z + (j >> 2)};
++                const auto hit = cells.find(id);
++                if (hit == cells.end() || !hit->second.valid) continue;
++                const double d2 = (hit->second.center - p).squaredNorm();
++                if (d2 < best_d2) {
++                    best_d2 = d2;
++                    best = &hit->second;
++                }
++            }
++            if (!best) continue;
++            const auto& n = best->normal;
++            const double r = n.dot(p - best->center);
++            if (std::abs(r) > cutoff) continue;
++            const double w = 1.0 / (1.0 + r * r / (0.06 * 0.06));
++            Eigen::Matrix<double, 6, 1> jac;
++            jac.head<3>() = n;
++            jac.tail<3>() = arm.cross(n);
++            H.noalias() += w * jac * jac.transpose();
++            rhs.noalias() -= w * r * jac;
++            ++inliers;
++            sqsum += r * r;
++        }
++        if (inliers < 90 || size_t(inliers) * 14 < eligible) return false;
++        rms = std::sqrt(sqsum / inliers);
++        const Mat3d normals = H.topLeftCorner<3, 3>();
++        Eigen::SelfAdjointEigenSolver<Mat3d> spectrum(normals, Eigen::EigenvaluesOnly);
++        if (spectrum.info() != Eigen::Success || spectrum.eigenvalues()[0] < 0.0008 * normals.trace()) return false;
++        // A corridor can constrain height and orientation much better than
++        // displacement along its axis. Keep the NDT estimate in weak modes.
++        if (spectrum.eigenvalues()[0] < 0.006 * normals.trace()) {
++            if (inliers < 200 || rms > 0.12) return false;
++            const Mat3d trust = 0.006 * normals.trace() * Mat3d::Identity();
++            H.topLeftCorner<3, 3>() += trust;
++            rhs.head<3>() += trust*(initial.translation()-t.translation());
++        }
++        Eigen::LDLT<Mat6d> solver(H);
++        if (solver.info() != Eigen::Success || !solver.isPositive()) return false;
++        const Eigen::Matrix<double, 6, 1> step = solver.solve(rhs);
++        if (!step.allFinite() || step.head<3>().norm() > 0.5 || step.tail<3>().norm() > 0.08) return false;
++        if (it == 6 || (it >= 2 && step.head<3>().norm() < 0.001 && step.tail<3>().norm() < 0.0001)) {
++            if (rms > 0.095 || (initial.translation() - t.translation()).norm() > 0.9 ||
++                (initial.so3().inverse() * t.so3()).log().norm() > 0.10) return false;
++            relative = t;
++            return true;
++        }
++        t.translation() += step.head<3>();
++        t.so3() = SO3::exp(step.tail<3>()) * t.so3();
++    }
++    return false;
++}
++
++}  // namespace lightning
+diff --git a/src/core/loop_closing/plane_fit.h b/src/core/loop_closing/plane_fit.h
+new file mode 100644
+index 0000000..2496f84
+--- /dev/null
++++ b/src/core/loop_closing/plane_fit.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "common/point_def.h"
++
++namespace lightning {
++// Refine an NDT hypothesis. Reject weak overlap and unobservable geometry.
++bool RefineLocalPlanes(const PointCloudType& target, const PointCloudType& source, SE3& relative,
++                       int& inliers, double& rms);
++}  // namespace lightning
+diff --git a/src/core/maps/tiled_map.cc b/src/core/maps/tiled_map.cc
+index b39fa4c..7beb399 100644
+--- a/src/core/maps/tiled_map.cc
++++ b/src/core/maps/tiled_map.cc
+@@ -27,6 +27,7 @@ bool TiledMap::ConvertFromFullPCD(CloudPtr map, const SE3& start_pose, const std
+         } else {
+             int id = chunk_id_;
+             auto new_chunk = std::make_shared<MapChunk>(id, grid, "");
++            new_chunk->AddPoint(pt);
+             static_chunks_.emplace(grid, new_chunk);
+             id_to_grid_.emplace(id, grid);
+             chunk_id_++;
+diff --git a/src/utils/pointcloud_utils.cc b/src/utils/pointcloud_utils.cc
+index 598f727..b5e20fa 100644
+--- a/src/utils/pointcloud_utils.cc
++++ b/src/utils/pointcloud_utils.cc
+@@ -104,6 +104,10 @@ CloudPtr VoxelGrid(CloudPtr cloud, float voxel_size) {
+     voxel.setInputCloud(cloud);
+ 
+     voxel.filter(*output);
++    // Like the sparse branch, a voxel centroid has no single capture
++    // timestamp. PCL does not populate our custom field. Leave the
++    // original point timestamps untouched for synchronization and deskew.
++    for (auto& pt : *output) pt.timestamp = 0.0;
+     return output;
+ }
+ 

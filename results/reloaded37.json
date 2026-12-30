@@ -1,0 +1,25 @@
+{
+  "map_keyframes": 690,
+  "accepted_records": 5089,
+  "time_tolerance_s": 1e-06,
+  "pairs": 621,
+  "excluded_keyframes": 69,
+  "aligned": false,
+  "same_recording": true,
+  "independent_ground_truth": false,
+  "max_time_difference_s": 0.0,
+  "translation_m": {
+    "median": 0.04659582523403087,
+    "p90": 0.12405030556928012,
+    "p99": 0.34046858647913464,
+    "maximum": 0.7922483713137136
+  },
+  "rotation_deg": {
+    "median": 0.2738351436569229,
+    "p90": 0.6612390640766503,
+    "p99": 2.0957223479825173,
+    "maximum": 3.469001718321504
+  },
+  "matched_span_s": 1106.400015115738,
+  "largest_position_difference_at_s": 1023.5846436023712
+}

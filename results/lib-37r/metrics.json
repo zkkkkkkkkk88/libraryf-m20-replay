@@ -1,0 +1,49 @@
+{
+  "poses": 690,
+  "points": 1583991,
+  "gap_m": 229.327269486421,
+  "dz_m": 0.4038206433615056,
+  "delta_xyz": [
+    -27.562000767530268,
+    -227.66459885690665,
+    0.4038206433615056
+  ],
+  "length_m": 1400.7071267980716,
+  "max_step_m": 2.3286430306187444,
+  "received": [
+    11098,
+    213167
+  ],
+  "worker": [
+    11098,
+    213167
+  ],
+  "dropped_after_receive": 0,
+  "counts_reconcile": true,
+  "updates": 5547,
+  "zero_matches": 0,
+  "match_p5": 971,
+  "active_loops": 34,
+  "backward_rejected": 0,
+  "overlaps_used": 191,
+  "imu_issues": 0,
+  "coast_count": 30,
+  "sync_overflows": 0,
+  "pcd_sha256": "6020e6d1029d2cca0bcfd6c72cf3b34243d12dd12c33573af99d11b6603161e1",
+  "poses_sha256": "078dd7039c77db23d9fcb6f941a4505849118823a596031844783637f48ba1d7",
+  "config_sha256": "fff04e6026a111140017eedacde2746aa398bc17c2c84cb68e73487ab69ce398",
+  "elapsed": {
+    "wall": 174.65,
+    "rss_kib": 772396,
+    "user": 339.04,
+    "sys": 27.83
+  },
+  "run": {
+    "build": "verify37",
+    "trial": "lib-37r",
+    "bag": "libraryf_0.db3",
+    "skip": 2,
+    "cpus": "1,3,9,11",
+    "loop": true
+  }
+}

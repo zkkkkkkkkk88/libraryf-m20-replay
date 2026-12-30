@@ -1,0 +1,14 @@
+I1230 03:15:22.509279    40 loop_closing.cc:588] optimize finished, loops: 1
+PASS rejection, incremental levels, restored sloping trajectory and exported poses
+PASS disjoint elevated features with known heading and translation, floor-only rejection
+PASS far motion, slope, dense foreground, narrow sector, unchanged pose, invalid vertical
+PASS relative height and tilt, sloping surfaces, narrow strips, separate decks, weak directions
+PASS coast: uphill, body rate, bias, time, split propagation and positive covariance
+constraint 1 inliers 10620 rms_m 0.0174693 translation_m 0.00132949 rotation_rad 0.000228875
+PASS rejected single plane without writing a transform
+PASS rejected non-overlap without writing a transform
+constraint 1 inliers 11115 rms_m 0.0157737 translation_m 0.0013333 rotation_rad 0.000112785
+PASS rejected single plane without writing a transform
+PASS rejected non-overlap without writing a transform
+PASS all
+PASS 50 runs: centroid XYZ and intensity, zero timestamps and unmodified inputs.

@@ -1,0 +1,27 @@
+{
+  "xyz_sha256": "de3800104097aceb7b2c7a5381c09ea08a43a237561df2e8c3bca03e0a07ae16",
+  "points": 1098996,
+  "tiles": 7,
+  "tile_points": 1098996,
+  "tiles_sha256": "52f8c11fb606fd6ce366375bfc87a7991108076cd9a2fa95979bce13e45a69cb",
+  "pose_count": 245,
+  "start_distance_m": 0.0,
+  "raw_points": 5900497,
+  "first_stamp": 1720904812.7032108,
+  "last_stamp": 1720905169.103171,
+  "log_effect_samples": 1785,
+  "sync_queue_warnings": 0,
+  "dropped_before_worker": [
+    0,
+    0
+  ],
+  "loop_trials": 18,
+  "accepted_constraints": 2,
+  "coarse_rejected": 15,
+  "plane_rejected": 0,
+  "coast_s": 0,
+  "dropped_before_receive": [
+    0,
+    0
+  ]
+}

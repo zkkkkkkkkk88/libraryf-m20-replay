@@ -1,0 +1,68 @@
+[
+  {
+    "run": "field-live37",
+    "cpu": "7",
+    "received": [
+      3575,
+      71464
+    ],
+    "processed": [
+      3575,
+      71464
+    ],
+    "lost_before_receiver": [
+      0,
+      0
+    ],
+    "lost_before_processing": [
+      0,
+      0
+    ],
+    "first_queue_overflow_approx_s_since_log_start": null,
+    "updates": 1785,
+    "zero_matches": 0,
+    "scan_points_p50_p90_max": [
+      2987.0,
+      6736.0,
+      15890.0
+    ],
+    "accepted_loops": 2,
+    "gap_m": 0.9031445107325722,
+    "signed_height_m": 0.4720828058458679,
+    "player_late_p99_ms": 1.5674751999999972,
+    "player_late_max_ms": 13.966961999999999
+  },
+  {
+    "run": "field-live37b",
+    "cpu": "0,2,4,6",
+    "received": [
+      3575,
+      71464
+    ],
+    "processed": [
+      3575,
+      71464
+    ],
+    "lost_before_receiver": [
+      0,
+      0
+    ],
+    "lost_before_processing": [
+      0,
+      0
+    ],
+    "first_queue_overflow_approx_s_since_log_start": null,
+    "updates": 1785,
+    "zero_matches": 0,
+    "scan_points_p50_p90_max": [
+      2987.0,
+      6736.0,
+      15890.0
+    ],
+    "accepted_loops": 2,
+    "gap_m": 0.9031445107325722,
+    "signed_height_m": 0.4720828058458679,
+    "player_late_p99_ms": 1.9668360599999717,
+    "player_late_max_ms": 19.667187
+  }
+]

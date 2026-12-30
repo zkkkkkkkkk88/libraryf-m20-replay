@@ -1,0 +1,57 @@
+{
+  "poses": 245,
+  "points": 1098996,
+  "gap_m": 0.9031445107325722,
+  "dz_m": 0.4720828058458679,
+  "delta_xyz": [
+    0.2186405328347947,
+    -0.7382439631265445,
+    0.4720828058458679
+  ],
+  "length_m": 479.40694664514615,
+  "max_step_m": 2.4057229505054725,
+  "received": [
+    3575,
+    71464
+  ],
+  "worker": [
+    3575,
+    71464
+  ],
+  "dropped_after_receive": 0,
+  "counts_reconcile": true,
+  "updates": 1785,
+  "zero_matches": 0,
+  "match_p5": 995,
+  "active_loops": 2,
+  "backward_rejected": 0,
+  "overlaps_used": 238,
+  "imu_issues": 0,
+  "coast_count": 0,
+  "sync_overflows": 0,
+  "pcd_sha256": "4b13db1031c69daf87400b9b48434268a30e00e688076171e5fe3e6c80d7fccc",
+  "poses_sha256": "13a247da0f858c7466acbfa18a7d14a942be62628b2b2006cfaf68d29080b29e",
+  "config_sha256": "e68b34261aa9a3005b2e48a1e57e774c2cb4ebf2bb3b8ecfd1a458f8e604387d",
+  "player": {
+    "duration": 357.46640428300003,
+    "wall_s": 357.466625435,
+    "published": {
+      "/LIDAR/POINTS": 3575,
+      "/IMU": 71464
+    },
+    "late_p99_ms": 1.9668360599999717,
+    "late_max_ms": 19.667187,
+    "saved": true
+  },
+  "run": {
+    "exe": "run_slam_online",
+    "exe_sha256": "4985b4ce505c54f96918bf0c6d1505a0f027222530000aa32ba1ba02f4bca4fc",
+    "config_sha256": "e68b34261aa9a3005b2e48a1e57e774c2cb4ebf2bb3b8ecfd1a458f8e604387d",
+    "bag": "field_0.db3",
+    "cores": "0,2,4,6",
+    "skip": 2,
+    "domain": "90",
+    "reliable": false,
+    "lib_sha256": "9d1ffea5a0fae912c5488c99ed4fd21a85aed5ea017234a196acbf0b8acdf71f"
+  }
+}

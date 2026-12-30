@@ -1,0 +1,38 @@
+{
+  "field-live37": {
+    "lio_logged_positions_sha256": "2369f41ce29310e8617a425fb44172c54712e0423c52a22e341f70b1e5da657c",
+    "accepted_loop_pairs": [
+      "1 with 235",
+      "3 with 240"
+    ],
+    "budget_triggers": 414,
+    "settings_sha256": "c114860a91b9e49111c51dd343415bdb7027b49bdb64a458398e346f82ac1477",
+    "library_sha256": "9d1ffea5a0fae912c5488c99ed4fd21a85aed5ea017234a196acbf0b8acdf71f",
+    "executable_sha256": "4985b4ce505c54f96918bf0c6d1505a0f027222530000aa32ba1ba02f4bca4fc"
+  },
+  "field-live37b": {
+    "lio_logged_positions_sha256": "2369f41ce29310e8617a425fb44172c54712e0423c52a22e341f70b1e5da657c",
+    "accepted_loop_pairs": [
+      "1 with 235",
+      "3 with 240"
+    ],
+    "budget_triggers": 414,
+    "settings_sha256": "e68b34261aa9a3005b2e48a1e57e774c2cb4ebf2bb3b8ecfd1a458f8e604387d",
+    "library_sha256": "9d1ffea5a0fae912c5488c99ed4fd21a85aed5ea017234a196acbf0b8acdf71f",
+    "executable_sha256": "4985b4ce505c54f96918bf0c6d1505a0f027222530000aa32ba1ba02f4bca4fc"
+  },
+  "timestamps_match": true,
+  "keyframes": 245,
+  "same_scans": 245,
+  "largest_time_delta_s": 0.0,
+  "optimized_pos_p50_p90_max_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "optimized_angle_p50_p90_max_deg": [
+    0.0,
+    0.0,
+    1.9878466759146985e-16
+  ]
+}
